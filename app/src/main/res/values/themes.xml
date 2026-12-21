@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.HourlyLedger" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#DDEEE8</item>
+        <item name="android:statusBarColor">#DDEEE8</item>
+        <item name="android:navigationBarColor">#E8F2EE</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
