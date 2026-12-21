@@ -20,9 +20,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -36,9 +38,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.*
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.round
+import kotlin.math.roundToLong
+
+// ---------- 常量 ----------
+const val APP_VERSION = "1.1.0"
+const val MAX_RATE = 10000.0 // 时薪/餐补上限（元），超过视为输入错误
 
 // ---------- 数据模型（与 iOS 2.46 字段一致） ----------
 data class WorkRecord(
@@ -54,37 +62,77 @@ data class WorkRecord(
     val mealLunch: Boolean? = null,
     val mealDinner: Boolean? = null
 ) {
-    val spanMinutes: Int get() { var s = endMinutes - startMinutes; if (s <= 0) s += 1440; return s }
+    // 上下班相同按 0 分钟在岗（不算 24 小时）；编辑器会拦截保存，这里兜底
+    val spanMinutes: Int get() {
+        if (endMinutes == startMinutes) return 0
+        var s = endMinutes - startMinutes; if (s < 0) s += 1440; return s
+    }
     val workMinutes: Int get() = max(0, spanMinutes - breakMinutes)
-    val workWage: Double get() = round2(workMinutes / 60.0 * rate)
+    // 金额一律以“分”为整数计算/汇总，避免 Double 累加误差
+    val workWageCents: Long get() = (workMinutes / 60.0 * rate * 100).roundToLong()
     val hasMealMarks: Boolean get() = mealLunch != null || mealDinner != null
     val meals: Int get() = if (hasMealMarks) (if (mealLunch == true) 1 else 0) + (if (mealDinner == true) 1 else 0) else max(0, mealCount ?: 0)
     val mealLabel: String get() = if (hasMealMarks) listOfNotNull(if (mealLunch == true) "中餐" else null, if (mealDinner == true) "晚餐" else null).joinToString("+") else "$meals 餐"
-    val mealWage: Double get() = round2(meals * (mealRate ?: 0.0))
-    val wage: Double get() = round2(workWage + mealWage)
+    val mealWageCents: Long get() = (meals * (mealRate ?: 0.0) * 100).roundToLong()
+    val wageCents: Long get() = workWageCents + mealWageCents
+    val workWage: Double get() = workWageCents / 100.0
+    val mealWage: Double get() = mealWageCents / 100.0
+    val wage: Double get() = wageCents / 100.0
     val startText: String get() = timeText(startMinutes)
     val endText: String get() = timeText(endMinutes)
     companion object {
         fun timeText(m: Int): String { val v = ((m % 1440) + 1440) % 1440; return "%02d:%02d".format(v / 60, v % 60) }
     }
 }
-fun round2(v: Double) = round(v * 100) / 100
-fun money(v: Double) = "¥" + "%.2f".format(v)
-fun plainMoney(v: Double) = "%.2f".format(v)
+fun moneyCents(cents: Long): String {
+    val sign = if (cents < 0) "-" else ""
+    val a = abs(cents)
+    return "¥$sign${a / 100}.${"%02d".format(a % 100)}"
+}
+fun plainMoneyCents(cents: Long): String {
+    val sign = if (cents < 0) "-" else ""
+    val a = abs(cents)
+    return "$sign${a / 100}.${"%02d".format(a % 100)}"
+}
+fun money(v: Double) = moneyCents((v * 100).roundToLong())
+fun plainMoney(v: Double) = plainMoneyCents((v * 100).roundToLong())
+/** 日历格子金额：四舍五入到整数（与 iOS shortMoney 一致，¥218.9 显示 ¥219） */
+fun shortMoneyCents(cents: Long) = "¥${(cents / 100.0).roundToLong()}"
 fun hoursText(minutes: Int): String {
     var t = "%.2f".format(minutes / 60.0)
     if (t.contains(".")) { while (t.endsWith("0")) t = t.dropLast(1); if (t.endsWith(".")) t = t.dropLast(1) }
     return t
 }
+/** 金额输入解析：只接受普通十进制（最多 2 位小数），拒绝 NaN/Infinity/科学计数法/负数/超大数 */
+fun parseMoneyInput(text: String): Double? {
+    val t = text.trim().replace("，", ".")
+    if (!t.matches(Regex("""\d+(\.\d{1,2})?|\.\d{1,2}"""))) return null
+    val v = t.toDoubleOrNull() ?: return null
+    return if (v.isFinite() && v >= 0 && v <= MAX_RATE) v else null
+}
 
 // ---------- JSON（iOS 备份格式兼容：LocalBackupPayload + ISO8601 日期） ----------
 object BackupJson {
+    // iOS JSONEncoder .iso8601 不带小数秒；ISO_INSTANT 会带小数秒导致 iOS 解码失败，必须截到秒
+    private val isoNoFraction: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC)
+    fun iso(instant: Instant): String = isoNoFraction.format(instant.truncatedTo(ChronoUnit.SECONDS))
+
+    /** 兼容带/不带小数秒、带时区偏移、纯日期等写法 */
+    fun parseInstant(text: String): Instant? {
+        val t = text.trim()
+        try { return Instant.parse(t) } catch (e: Exception) { }
+        try { return OffsetDateTime.parse(t).toInstant() } catch (e: Exception) { }
+        try { return LocalDateTime.parse(t).atZone(ZoneId.systemDefault()).toInstant() } catch (e: Exception) { }
+        return null
+    }
+
     fun recordToJson(r: WorkRecord): JSONObject {
         val o = JSONObject()
         o.put("id", r.id.uppercase())
-        // iOS: date 为当天0点，ISO8601 编码
+        // iOS: date 为当天0点，ISO8601 编码（无小数秒）
         val instant = r.date.atStartOfDay(ZoneId.systemDefault()).toInstant()
-        o.put("date", DateTimeFormatter.ISO_INSTANT.format(instant))
+        o.put("date", iso(instant))
         o.put("startMinutes", r.startMinutes); o.put("endMinutes", r.endMinutes)
         o.put("breakMinutes", r.breakMinutes); o.put("rate", r.rate); o.put("note", r.note)
         r.mealCount?.let { o.put("mealCount", it) }
@@ -95,16 +143,28 @@ object BackupJson {
     }
     fun recordFromJson(o: JSONObject): WorkRecord? = try {
         val dateStr = o.getString("date")
-        val date = try { Instant.parse(dateStr).atZone(ZoneId.systemDefault()).toLocalDate() }
-                   catch (e: Exception) { LocalDate.parse(dateStr.take(10)) }
+        val date = parseInstant(dateStr)?.atZone(ZoneId.systemDefault())?.toLocalDate()
+            ?: LocalDate.parse(dateStr.take(10))
+        val start = o.getInt("startMinutes"); val end = o.getInt("endMinutes")
+        val brk = o.optInt("breakMinutes", 0)
+        val rate = o.getDouble("rate")
+        val mealCount = if (o.has("mealCount") && !o.isNull("mealCount")) o.getInt("mealCount") else null
+        val mealRate = if (o.has("mealRate") && !o.isNull("mealRate")) o.getDouble("mealRate") else null
+        // 导入校验：非法数值整条跳过并计数，不静默落库
+        require(start in 0..1439 && end in 0..1439) { "time" }
+        require(brk in 0..1439) { "break" }
+        require(rate.isFinite() && rate >= 0 && rate <= MAX_RATE) { "rate" }
+        require(mealCount == null || mealCount in 0..10) { "mealCount" }
+        require(mealRate == null || (mealRate.isFinite() && mealRate >= 0 && mealRate <= MAX_RATE)) { "mealRate" }
+        val rawId = o.optString("id", "")
         WorkRecord(
-            id = o.optString("id", UUID.randomUUID().toString()),
+            id = if (rawId.isBlank()) UUID.randomUUID().toString() else rawId,
             date = date,
-            startMinutes = o.getInt("startMinutes"), endMinutes = o.getInt("endMinutes"),
-            breakMinutes = o.optInt("breakMinutes", 0), rate = o.getDouble("rate"),
-            note = o.optString("note", ""),
-            mealCount = if (o.has("mealCount") && !o.isNull("mealCount")) o.getInt("mealCount") else null,
-            mealRate = if (o.has("mealRate") && !o.isNull("mealRate")) o.getDouble("mealRate") else null,
+            startMinutes = start, endMinutes = end,
+            breakMinutes = brk, rate = rate,
+            note = o.optString("note", "").take(1000),
+            mealCount = mealCount,
+            mealRate = mealRate,
             mealLunch = if (o.has("mealLunch") && !o.isNull("mealLunch")) o.getBoolean("mealLunch") else null,
             mealDinner = if (o.has("mealDinner") && !o.isNull("mealDinner")) o.getBoolean("mealDinner") else null
         )
@@ -114,24 +174,32 @@ object BackupJson {
         val arr = JSONArray(); records.forEach { arr.put(recordToJson(it)) }
         val o = JSONObject()
         o.put("records", arr); o.put("defaultRate", rate); o.put("listDays", listDays)
-        o.put("savedAt", DateTimeFormatter.ISO_INSTANT.format(Instant.now()))
+        o.put("savedAt", iso(Instant.now())) // 无小数秒，与 iOS .iso8601 一致
         o.put("mealAllowancePerMeal", meal)
         return o.toString(2)
     }
-    data class ImportResult(val records: List<WorkRecord>, val rate: Double?, val listDays: Int?, val meal: Double?)
+    data class ImportResult(
+        val records: List<WorkRecord>, val rate: Double?, val listDays: Int?, val meal: Double?,
+        val totalInFile: Int, val invalidCount: Int
+    )
     fun import(text: String): ImportResult? {
         val t = text.trim()
         return try {
             if (t.startsWith("[")) {
                 val arr = JSONArray(t)
-                ImportResult((0 until arr.length()).mapNotNull { recordFromJson(arr.getJSONObject(it)) }, null, null, null)
+                val parsed = (0 until arr.length()).map { recordFromJson(arr.getJSONObject(it)) }
+                ImportResult(parsed.filterNotNull(), null, null, null, arr.length(), parsed.count { it == null })
             } else {
                 val o = JSONObject(t); val arr = o.getJSONArray("records")
+                // savedAt 兼容带/不带小数秒：能解析则解析，解析不了也不拒绝整份备份
+                if (o.has("savedAt") && !o.isNull("savedAt")) parseInstant(o.optString("savedAt"))
+                val parsed = (0 until arr.length()).map { recordFromJson(arr.getJSONObject(it)) }
                 ImportResult(
-                    (0 until arr.length()).mapNotNull { recordFromJson(arr.getJSONObject(it)) },
-                    if (o.has("defaultRate")) o.getDouble("defaultRate") else null,
-                    if (o.has("listDays")) o.getInt("listDays") else null,
-                    if (o.has("mealAllowancePerMeal") && !o.isNull("mealAllowancePerMeal")) o.getDouble("mealAllowancePerMeal") else null
+                    parsed.filterNotNull(),
+                    if (o.has("defaultRate") && !o.isNull("defaultRate")) o.getDouble("defaultRate") else null,
+                    if (o.has("listDays") && !o.isNull("listDays")) o.getInt("listDays") else null,
+                    if (o.has("mealAllowancePerMeal") && !o.isNull("mealAllowancePerMeal")) o.getDouble("mealAllowancePerMeal") else null,
+                    arr.length(), parsed.count { it == null }
                 )
             }
         } catch (e: Exception) { null }
@@ -141,8 +209,8 @@ object BackupJson {
         val lines = mutableListOf("日期,上班,下班,休息(分钟),工时(小时),时薪(元),工时工资(元),餐别,餐数,每餐餐补(元),餐补(元),当天合计(元),备注")
         records.forEach { r ->
             lines.add(listOf(r.date.toString(), r.startText, r.endText, r.breakMinutes.toString(), hoursText(r.workMinutes),
-                plainMoney(r.rate), plainMoney(r.workWage), if (r.meals > 0) r.mealLabel else "", r.meals.toString(),
-                plainMoney(r.mealRate ?: 0.0), plainMoney(r.mealWage), plainMoney(r.wage), esc(r.note)).joinToString(","))
+                plainMoney(r.rate), plainMoneyCents(r.workWageCents), if (r.meals > 0) r.mealLabel else "", r.meals.toString(),
+                plainMoney(r.mealRate ?: 0.0), plainMoneyCents(r.mealWageCents), plainMoneyCents(r.wageCents), esc(r.note)).joinToString(","))
         }
         return "\uFEFF" + lines.joinToString("\r\n")
     }
@@ -151,37 +219,103 @@ object BackupJson {
 // ---------- 存储 ----------
 class Store(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("hourly", Context.MODE_PRIVATE)
+    /** 本地数据损坏提示（不静默丢数据）：原始损坏数据保留在 prefs 并可导出 */
+    var corruptWarning by mutableStateOf<String?>(null); private set
+    var corruptRaw: String? = null; private set
     var records: List<WorkRecord> by mutableStateOf(loadRecords()); private set
-    var defaultRate: Double by mutableStateOf(prefs.getFloat("rate", 26f).toDouble()); private set
-    var mealPerMeal: Double by mutableStateOf(prefs.getFloat("meal", 9f).toDouble()); private set
-    var listDays: Int by mutableStateOf(prefs.getInt("listDays", 3)); private set
+    var defaultRate: Double by mutableStateOf(loadDouble("rate", 26.0)); private set
+    var mealPerMeal: Double by mutableStateOf(loadDouble("meal", 9.0)); private set
+    var listDays: Int by mutableStateOf(try { prefs.getInt("listDays", 3) } catch (e: Exception) { 3 }); private set
+
+    /** Double 精度存储（Long bits）；兼容旧版 Float，写入时同步旧键方便降级 */
+    private fun loadDouble(key: String, def: Double): Double {
+        val v = try {
+            if (prefs.contains(key + "_d")) Double.fromBits(prefs.getLong(key + "_d", def.toRawBits()))
+            else prefs.getFloat(key, def.toFloat()).toDouble()
+        } catch (e: Exception) { def }
+        return if (v.isFinite() && v >= 0 && v <= MAX_RATE) v else def
+    }
+    private fun saveDouble(key: String, v: Double) {
+        prefs.edit().putLong(key + "_d", v.toRawBits()).putFloat(key, v.toFloat()).apply()
+    }
+
+    private fun preserveCorrupt(raw: String) {
+        corruptRaw = raw
+        try {
+            if (prefs.getString("records_corrupt", null) != raw) {
+                prefs.edit().putString("records_corrupt", raw)
+                    .putLong("records_corrupt_at", System.currentTimeMillis()).apply()
+            }
+        } catch (e: Exception) { }
+    }
 
     private fun loadRecords(): List<WorkRecord> {
-        val s = prefs.getString("records", null) ?: return emptyList()
-        return BackupJson.import(s)?.records ?: emptyList()
+        val raw = try { prefs.getString("records", null) } catch (e: Exception) { null }
+        if (raw.isNullOrBlank()) return emptyList()
+        val res = BackupJson.import(raw)
+        if (res != null && res.invalidCount == 0) {
+            return res.records.distinctBy { it.id.lowercase() }
+        }
+        // 损坏或部分损坏：先保留原始数据，绝不静默丢弃
+        preserveCorrupt(raw)
+        if (res != null && res.records.isNotEmpty()) {
+            val kept = res.records.distinctBy { it.id.lowercase() }
+            corruptWarning = "本地数据有 ${res.invalidCount} 条损坏，已保留原始数据，其余 ${kept.size} 条正常载入。可先导出损坏数据留底。"
+            return kept
+        }
+        // 整份损坏：尝试上一次自动备份恢复
+        val prev = try { prefs.getString("records_prev", null) } catch (e: Exception) { null }
+        val prevRes = prev?.let { BackupJson.import(it) }
+        if (prev != null && prevRes != null && prevRes.records.isNotEmpty()) {
+            val kept = prevRes.records.distinctBy { it.id.lowercase() }
+            try { prefs.edit().putString("records", prev).apply() } catch (e: Exception) { }
+            corruptWarning = "本地数据损坏，已从上一次自动备份恢复 ${kept.size} 条；损坏的原始数据已另行保留，可导出查看。"
+            return kept
+        }
+        corruptWarning = "本地数据损坏且没有可用备份。原始数据已保留（可导出留底），当前按空账本打开；建议先导出损坏数据，再记新账。"
+        return emptyList()
     }
-    private fun save() { prefs.edit().putString("records", BackupJson.export(records, defaultRate, listDays, mealPerMeal)).apply() }
+    fun dismissCorruptWarning() { corruptWarning = null }
+
+    private fun save() {
+        val editor = prefs.edit()
+        // 滚动保留上一份完好数据，损坏时可恢复
+        try {
+            val prev = prefs.getString("records", null)
+            if (!prev.isNullOrBlank() && BackupJson.import(prev)?.invalidCount == 0) {
+                editor.putString("records_prev", prev)
+            }
+        } catch (e: Exception) { }
+        editor.putString("records", BackupJson.export(records, defaultRate, listDays, mealPerMeal)).apply()
+    }
     fun add(r: WorkRecord) { records = records + r; save() }
     fun update(r: WorkRecord) { records = if (records.any { it.id == r.id }) records.map { if (it.id == r.id) r else it } else records + r; save() }
     fun delete(r: WorkRecord) { records = records.filter { it.id != r.id }; save() }
-    fun applyRate(v: Double) { defaultRate = v; prefs.edit().putFloat("rate", v.toFloat()).apply() }
-    fun applyMeal(v: Double) { mealPerMeal = v; prefs.edit().putFloat("meal", v.toFloat()).apply() }
+    fun applyRate(v: Double) { defaultRate = v; saveDouble("rate", v) }
+    fun applyMeal(v: Double) { mealPerMeal = v; saveDouble("meal", v) }
     fun applyListDays(v: Int) { listDays = v; prefs.edit().putInt("listDays", v).apply() }
-    fun importMerge(text: String): Triple<Int, Int, Int>? {
+
+    data class ImportOutcome(val added: Int, val skipped: Int, val totalValid: Int, val invalid: Int)
+    fun importMerge(text: String): ImportOutcome? {
         val res = BackupJson.import(text) ?: return null
-        val existing = records.map { it.id.lowercase() }.toSet()
-        val missing = res.records.filter { it.id.lowercase() !in existing }
+        // 按 id 去重：与本机重复、以及备份文件内部重复，都只保留第一条
+        val seen = records.map { it.id.lowercase() }.toMutableSet()
+        val missing = mutableListOf<WorkRecord>()
+        var skipped = 0
+        for (r in res.records) {
+            if (seen.add(r.id.lowercase())) missing.add(r) else skipped++
+        }
         if (missing.isNotEmpty()) { records = records + missing; save() }
-        res.rate?.takeIf { it > 0 }?.let { applyRate(it) }
+        res.rate?.takeIf { it.isFinite() && it > 0 && it <= MAX_RATE }?.let { applyRate(it) }
         res.listDays?.takeIf { it in listOf(0, 1, 3, 7) }?.let { applyListDays(it) }
-        res.meal?.takeIf { it > 0 }?.let { applyMeal(it) }
-        return Triple(missing.size, res.records.size - missing.size, res.records.size)
+        res.meal?.takeIf { it.isFinite() && it > 0 && it <= MAX_RATE }?.let { applyMeal(it) }
+        return ImportOutcome(missing.size, skipped, res.records.size, res.invalidCount)
     }
 }
 
 // ---------- 主题色 ----------
 val DeepGreen = Color(0xFF0E3B33); val BrandGreen = Color(0xFF0E7C6B); val LightGreen = Color(0xFFBFE0D8)
-val Ink = Color(0xFF17302B); val SubInk = Color(0xFF6B7F7A)
+val Ink = Color(0xFF17302B); val SubInk = Color(0xFF6B7F7A); val DangerRed = Color(0xFFC0392B)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -195,23 +329,35 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun App(store: Store) {
     val ctx = LocalContext.current
-    var month by remember { mutableStateOf(YearMonth.now()) }
-    var selectedDay by remember { mutableStateOf<LocalDate?>(null) }
-    var editor by remember { mutableStateOf<WorkRecord?>(null) }
-    var showEditor by remember { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
+    // 旋转/进程回收后保留界面与编辑状态
+    var monthStr by rememberSaveable { mutableStateOf(YearMonth.now().toString()) }
+    val month = try { YearMonth.parse(monthStr) } catch (e: Exception) { YearMonth.now() }
+    var allMonths by rememberSaveable { mutableStateOf(false) }
+    var selectedDayStr by rememberSaveable { mutableStateOf("") }
+    val selectedDay = if (selectedDayStr.isBlank()) null else try { LocalDate.parse(selectedDayStr) } catch (e: Exception) { null }
+    var editorId by rememberSaveable { mutableStateOf("") }
+    var showEditor by rememberSaveable { mutableStateOf(false) }
+    var editorSession by rememberSaveable { mutableStateOf(0L) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var settingsSession by rememberSaveable { mutableStateOf(0L) }
     var showMenu by remember { mutableStateOf(false) }
     var showMonthMenu by remember { mutableStateOf(false) }
+    var showCsvPicker by rememberSaveable { mutableStateOf(false) }
+    var csvScope by rememberSaveable { mutableStateOf("ALL") } // ALL 或 yyyy-MM
 
-    val monthRecords = store.records.filter { YearMonth.from(it.date) == month }
-    val sorted = monthRecords.sortedWith(compareByDescending<WorkRecord> { it.date }.thenBy { it.startMinutes })
+    fun openNewEditor() { editorId = ""; editorSession++; showEditor = true }
+    fun openEditEditor(r: WorkRecord) { editorId = r.id; editorSession++; showEditor = true }
+
+    val summaryRecords = if (allMonths) store.records else store.records.filter { YearMonth.from(it.date) == month }
+    val sorted = summaryRecords.sortedWith(compareByDescending<WorkRecord> { it.date }.thenBy { it.startMinutes })
     val groupsAll = sorted.groupBy { it.date }.entries.sortedByDescending { it.key }
-    val groups = if (store.listDays == 0) groupsAll else groupsAll.take(store.listDays)
-    val totalWage = monthRecords.sumOf { it.wage }
-    val totalMinutes = monthRecords.sumOf { it.workMinutes }
-    val totalDays = monthRecords.map { it.date }.toSet().size
-    val totalMealWage = monthRecords.sumOf { it.mealWage }
-    val totalMeals = monthRecords.sumOf { it.meals }
+    val groups = if (allMonths || store.listDays == 0) groupsAll else groupsAll.take(store.listDays)
+    val totalWageCents = summaryRecords.sumOf { it.wageCents }
+    val totalMinutes = summaryRecords.sumOf { it.workMinutes }
+    val totalDays = summaryRecords.map { it.date }.toSet().size
+    val totalMealCents = summaryRecords.sumOf { it.mealWageCents }
+    val totalMeals = summaryRecords.sumOf { it.meals }
+    val allMonthOptions = (store.records.map { YearMonth.from(it.date) }.toSet() + YearMonth.now()).sortedDescending()
 
     fun toast(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
     val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
@@ -220,20 +366,38 @@ fun App(store: Store) {
             toast("备份已导出（${store.records.size} 条）")
         } catch (e: Exception) { toast("导出失败") }
     }
+    val exportCorrupt = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri: Uri? ->
+        if (uri != null) try {
+            ctx.contentResolver.openOutputStream(uri)?.use { it.write((store.corruptRaw ?: "").toByteArray()) }
+            toast("损坏数据已导出留底")
+        } catch (e: Exception) { toast("导出失败") }
+    }
     val exportCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri: Uri? ->
         if (uri != null) try {
-            ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.csv(sorted).toByteArray()) }
-            toast("CSV 已导出")
+            val recs = (if (csvScope == "ALL") store.records
+                        else store.records.filter { YearMonth.from(it.date).toString() == csvScope })
+                .sortedWith(compareByDescending<WorkRecord> { it.date }.thenBy { it.startMinutes })
+            ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.csv(recs).toByteArray()) }
+            toast("CSV 已导出（${recs.size} 条）")
         } catch (e: Exception) { toast("导出失败") }
     }
     val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) try {
             val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
             val r = store.importMerge(text)
-            toast(if (r == null) "备份文件格式无法识别" else "导入完成：新增 ${r.first} 条，已存在 ${r.second} 条（共 ${r.third} 条）")
+            toast(if (r == null) "备份文件格式无法识别"
+                  else "导入完成：新增 ${r.added} 条，已存在跳过 ${r.skipped} 条" +
+                       (if (r.invalid > 0) "，损坏跳过 ${r.invalid} 条" else "") + "（共 ${r.totalValid + r.invalid} 条）")
         } catch (e: Exception) { toast("导入失败") }
     }
     fun backupName(): String = "工时账本备份-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")) + ".json"
+    fun startCsv(scope: String) {
+        csvScope = scope; showCsvPicker = false
+        val count = if (scope == "ALL") store.records.size
+                    else store.records.count { YearMonth.from(it.date).toString() == scope }
+        if (count == 0) toast("所选范围还没有记录")
+        else exportCsv.launch(if (scope == "ALL") "工时工资_全部.csv" else "工时工资_$scope.csv")
+    }
 
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFFCDE8DF), Color(0xFFF4F7F2), Color(0xFFDCE9F2))))) {
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentPadding = PaddingValues(top = 28.dp, bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -243,15 +407,27 @@ fun App(store: Store) {
                         Text("工时账本", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Ink)
                         Text("小时工 · 按天结算", color = SubInk, fontSize = 13.sp)
                     }
-                    IconBtn("⚙") { showSettings = true }
+                    IconBtn("⚙") { settingsSession++; showSettings = true }
                     Spacer(Modifier.width(10.dp))
                     Box {
                         IconBtn("···") { showMenu = true }
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                            DropdownMenuItem(text = { Text("导出 CSV") }, onClick = { showMenu = false; if (sorted.isEmpty()) toast("本月还没有记录") else exportCsv.launch("工时工资_$month.csv") })
+                            DropdownMenuItem(text = { Text("导出 CSV（选月份）") }, onClick = { showMenu = false; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出备份文件") }, onClick = { showMenu = false; exportBackup.launch(backupName()) })
                             DropdownMenuItem(text = { Text("导入备份文件") }, onClick = { showMenu = false; importBackup.launch(arrayOf("application/json", "*/*")) })
-                            DropdownMenuItem(text = { Text("记一笔工时") }, onClick = { showMenu = false; editor = null; showEditor = true })
+                            DropdownMenuItem(text = { Text("记一笔工时") }, onClick = { showMenu = false; openNewEditor() })
+                        }
+                    }
+                }
+            }
+            store.corruptWarning?.let { warning ->
+                item {
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Color(0xFFFDECEA)).padding(16.dp)) {
+                        Text("⚠ 本地数据异常", fontWeight = FontWeight.Bold, color = DangerRed)
+                        Text(warning, color = Ink, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+                        Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = { exportCorrupt.launch("工时账本损坏数据留底.txt") }) { Text("导出损坏数据") }
+                            TextButton(onClick = { store.dismissCorruptWarning() }) { Text("知道了") }
                         }
                     }
                 }
@@ -264,28 +440,28 @@ fun App(store: Store) {
                     Spacer(Modifier.height(18.dp))
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Column(Modifier.weight(1f)) {
-                            Text("${month.monthValue} 月工资", color = Color(0xFFB9D8CF), fontSize = 13.sp)
+                            Text(if (allMonths) "全部工资" else "${month.monthValue} 月工资", color = Color(0xFFB9D8CF), fontSize = 13.sp)
                             Row(verticalAlignment = Alignment.Bottom) {
                                 Text("¥", color = Color.White, fontSize = 20.sp)
-                                Text(plainMoney(totalWage), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Bold)
+                                Text(plainMoneyCents(totalWageCents), color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             StatLine("工时", "${hoursText(totalMinutes)} h")
                             StatLine("出勤", "$totalDays 天")
-                            if (totalMeals > 0) StatLine("餐补", "${money(totalMealWage)} · $totalMeals 餐")
+                            if (totalMeals > 0) StatLine("餐补", "${moneyCents(totalMealCents)} · $totalMeals 餐")
                         }
                     }
                 }
             }
             item {
                 CalendarCard(month, store.records, selectedDay,
-                    onShift = { month = month.plusMonths(it.toLong()); selectedDay = null },
-                    onToday = { month = YearMonth.now(); selectedDay = LocalDate.now() },
-                    onPick = { selectedDay = it })
+                    onShift = { monthStr = month.plusMonths(it.toLong()).toString(); selectedDayStr = "" },
+                    onToday = { monthStr = YearMonth.now().toString(); selectedDayStr = LocalDate.now().toString() },
+                    onPick = { selectedDayStr = it.toString() })
             }
             item {
-                Button(onClick = { editor = null; showEditor = true }, Modifier.fillMaxWidth().height(54.dp),
+                Button(onClick = { openNewEditor() }, Modifier.fillMaxWidth().height(54.dp),
                     shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) {
                     Text("＋  记一笔工时", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 }
@@ -294,15 +470,16 @@ fun App(store: Store) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("每日工资", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
                     Spacer(Modifier.width(8.dp))
-                    Text(if (store.listDays == 0) "全部" else "最近 ${store.listDays} 天", color = SubInk, fontSize = 13.sp)
+                    Text(if (allMonths) "全部月份" else if (store.listDays == 0) "全部" else "最近 ${store.listDays} 天", color = SubInk, fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
                     Box {
-                        Text("${month.year}年${month.monthValue}月 ▾", color = Ink, fontSize = 14.sp,
+                        Text((if (allMonths) "全部" else "${month.year}年${month.monthValue}月") + " ▾", color = Ink, fontSize = 14.sp,
                             modifier = Modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.85f)).clickable { showMonthMenu = true }.padding(horizontal = 14.dp, vertical = 8.dp))
                         DropdownMenu(expanded = showMonthMenu, onDismissRequest = { showMonthMenu = false }) {
-                            val months = (store.records.map { YearMonth.from(it.date) }.toSet() + YearMonth.now()).sortedDescending()
-                            months.forEach { m ->
-                                DropdownMenuItem(text = { Text("${m.year} 年 ${m.monthValue} 月") }, onClick = { month = m; selectedDay = null; showMonthMenu = false })
+                            DropdownMenuItem(text = { Text("全部月份汇总") }, onClick = { allMonths = true; showMonthMenu = false })
+                            allMonthOptions.forEach { m ->
+                                DropdownMenuItem(text = { Text("${m.year} 年 ${m.monthValue} 月") },
+                                    onClick = { allMonths = false; monthStr = m.toString(); selectedDayStr = ""; showMonthMenu = false })
                             }
                         }
                     }
@@ -326,40 +503,67 @@ fun App(store: Store) {
                         }
                         Spacer(Modifier.weight(1f))
                         Text("${hoursText(recs.sumOf { it.workMinutes })} 小时  ", color = SubInk, fontSize = 13.sp)
-                        Text(money(recs.sumOf { it.wage }), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(moneyCents(recs.sumOf { it.wageCents }), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                     recs.forEach { r ->
                         HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color(0xFFE3EDE9))
-                        Row(Modifier.fillMaxWidth().clickable { editor = r; showEditor = true }, verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.fillMaxWidth().clickable { openEditEditor(r) }, verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Row {
                                     Text("${r.startText}–${r.endText}", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 16.sp)
                                     if (r.breakMinutes > 0) Text("  休 ${r.breakMinutes} 分", color = SubInk, fontSize = 13.sp)
                                 }
                                 Text("${hoursText(r.workMinutes)} 小时 × ${money(r.rate)}/小时", color = SubInk, fontSize = 13.sp)
-                                if (r.meals > 0) Text("餐补 ${r.mealLabel} × ${money(r.mealRate ?: 0.0)} = ${money(r.mealWage)}", color = SubInk, fontSize = 13.sp)
+                                if (r.meals > 0) Text("餐补 ${r.mealLabel} × ${money(r.mealRate ?: 0.0)} = ${moneyCents(r.mealWageCents)}", color = SubInk, fontSize = 13.sp)
                                 if (r.note.isNotBlank()) Text("💬 ${r.note}", color = SubInk, fontSize = 13.sp)
                             }
-                            Text(money(r.wage), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                            Text(moneyCents(r.wageCents), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
                     }
                 }
             }
-            item { Text("工时账本 · © 2026 史冬亮 · 安卓版 1.0.0", color = SubInk, fontSize = 12.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
+            item { Text("工时账本 · © 2026 史冬亮 · 安卓版 $APP_VERSION", color = SubInk, fontSize = 12.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
         }
     }
 
+    if (showCsvPicker) {
+        AlertDialog(onDismissRequest = { showCsvPicker = false },
+            title = { Text("导出 CSV：选择月份") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("全部记录（${store.records.size} 条）", color = Ink, fontSize = 16.sp,
+                        modifier = Modifier.fillMaxWidth().clickable { startCsv("ALL") }.padding(vertical = 12.dp))
+                    allMonthOptions.forEach { m ->
+                        val count = store.records.count { YearMonth.from(it.date) == m }
+                        Text("${m.year} 年 ${m.monthValue} 月（$count 条）", color = Ink, fontSize = 16.sp,
+                            modifier = Modifier.fillMaxWidth().clickable { startCsv(m.toString()) }.padding(vertical = 12.dp))
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showCsvPicker = false }) { Text("取消") } })
+    }
+
     if (showEditor) {
-        EditorDialog(store, editor, selectedDay ?: LocalDate.now(),
-            onDismiss = { showEditor = false },
-            onSave = { r -> if (editor == null) store.add(r) else store.update(r); month = YearMonth.from(r.date); showEditor = false; toast("已保存") },
-            onDelete = { r -> store.delete(r); showEditor = false; toast("已删除") })
+        val existing = if (editorId.isBlank()) null else store.records.firstOrNull { it.id == editorId }
+        key(editorSession) {
+            EditorDialog(store, existing, selectedDay ?: LocalDate.now(),
+                onDismiss = { showEditor = false },
+                onSave = { r ->
+                    if (existing == null) store.add(r) else store.update(r)
+                    allMonths = false; monthStr = YearMonth.from(r.date).toString()
+                    showEditor = false; toast("已保存")
+                },
+                onDelete = { r -> store.delete(r); showEditor = false; toast("已删除") })
+        }
     }
     if (showSettings) {
-        SettingsDialog(store, onDismiss = { showSettings = false },
-            onExportBackup = { exportBackup.launch(backupName()) },
-            onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) },
-            onExportCsv = { if (sorted.isEmpty()) toast("本月还没有记录") else exportCsv.launch("工时工资_$month.csv") })
+        key(settingsSession) {
+            SettingsDialog(store, onDismiss = { showSettings = false },
+                onExportBackup = { exportBackup.launch(backupName()) },
+                onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) },
+                onExportCsv = { showSettings = false; showCsvPicker = true })
+        }
     }
 }
 
@@ -380,10 +584,11 @@ fun dayLabel(d: LocalDate): String {
 @Composable
 fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDate?, onShift: (Int) -> Unit, onToday: () -> Unit, onPick: (LocalDate) -> Unit) {
     val byDay = records.filter { YearMonth.from(it.date) == month }.groupBy { it.date }
-    val totalMinutes = byDay.values.flatten().sumOf { it.workMinutes }
-    val totalWage = byDay.values.flatten().sumOf { it.wage }
-    val totalMeal = byDay.values.flatten().sumOf { it.mealWage }
-    val totalMeals = byDay.values.flatten().sumOf { it.meals }
+    val monthRecs = byDay.values.flatten()
+    val totalMinutes = monthRecs.sumOf { it.workMinutes }
+    val totalWageCents = monthRecs.sumOf { it.wageCents }
+    val totalMealCents = monthRecs.sumOf { it.mealWageCents }
+    val totalMeals = monthRecs.sumOf { it.meals }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color.White.copy(alpha = 0.88f)).padding(16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("${month.year} 年 ${month.monthValue} 月", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
@@ -415,7 +620,8 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
                             if (isToday) Box(Modifier.size(26.dp).clip(CircleShape).background(BrandGreen), contentAlignment = Alignment.Center) {
                                 Text("${day.dayOfMonth}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             } else Text("${day.dayOfMonth}", color = if (recs != null) Ink else SubInk, fontWeight = if (recs != null) FontWeight.SemiBold else FontWeight.Normal, fontSize = 15.sp, modifier = Modifier.height(26.dp))
-                            Text(if (recs != null) "¥${recs.sumOf { it.wage }.toInt()}" else " ", color = BrandGreen, fontSize = 11.sp)
+                            // 四舍五入到整数，与 iOS 一致（不再截断）
+                            Text(if (recs != null) shortMoneyCents(recs.sumOf { it.wageCents }) else " ", color = BrandGreen, fontSize = 11.sp)
                         }
                     }
                 }
@@ -425,9 +631,9 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
         HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Color(0xFFE3EDE9))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("本月 ${hoursText(totalMinutes)} 小时 · ${byDay.size} 天", color = SubInk, fontSize = 13.sp)
-            if (totalMeals > 0) Text(" · 餐补 ${money(totalMeal)} · $totalMeals 餐", color = SubInk, fontSize = 13.sp)
+            if (totalMeals > 0) Text(" · 餐补 ${moneyCents(totalMealCents)} · $totalMeals 餐", color = SubInk, fontSize = 13.sp)
             Spacer(Modifier.weight(1f))
-            Text(money(totalWage), color = BrandGreen, fontWeight = FontWeight.Bold)
+            Text(moneyCents(totalWageCents), color = BrandGreen, fontWeight = FontWeight.Bold)
         }
         selected?.let { day ->
             val recs = byDay[day]
@@ -435,7 +641,7 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
             Text(
                 if (recs == null) "${day.monthValue}月${day.dayOfMonth}日 无记录，点「记一笔工时」添加"
                 else "${day.monthValue}月${day.dayOfMonth}日 ${recs.minOf { it.startText }}–${recs.maxOf { it.endText }} · ${hoursText(recs.sumOf { it.workMinutes })} 小时" +
-                    (if (recs.sumOf { it.mealWage } > 0) " · 餐补 ${money(recs.sumOf { it.mealWage })}" else "") + " · ${money(recs.sumOf { it.wage })}",
+                    (if (recs.sumOf { it.mealWageCents } > 0) " · 餐补 ${moneyCents(recs.sumOf { it.mealWageCents })}" else "") + " · ${moneyCents(recs.sumOf { it.wageCents })}",
                 color = Ink, fontSize = 13.sp)
         }
     }
@@ -444,19 +650,34 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, onDismiss: () -> Unit, onSave: (WorkRecord) -> Unit, onDelete: (WorkRecord) -> Unit) {
-    var date by remember { mutableStateOf(existing?.date ?: defaultDate) }
-    var start by remember { mutableStateOf(existing?.startMinutes ?: 8 * 60) }
-    var end by remember { mutableStateOf(existing?.endMinutes ?: 23 * 60) }
-    var breakMin by remember { mutableStateOf((existing?.breakMinutes ?: 60).toString()) }
-    var rate by remember { mutableStateOf(plainMoney(existing?.rate ?: store.defaultRate)) }
-    var note by remember { mutableStateOf(existing?.note ?: "") }
-    var lunch by remember { mutableStateOf(existing?.mealLunch ?: ((existing?.mealCount ?: 0) >= 1)) }
-    var dinner by remember { mutableStateOf(existing?.mealDinner ?: ((existing?.mealCount ?: 0) >= 2)) }
-    var pick by remember { mutableStateOf<String?>(null) } // date/start/end
+    // rememberSaveable：旋转/进程回收后编辑内容不丢
+    var dateStr by rememberSaveable { mutableStateOf((existing?.date ?: defaultDate).toString()) }
+    val date = try { LocalDate.parse(dateStr) } catch (e: Exception) { defaultDate }
+    var start by rememberSaveable { mutableStateOf(existing?.startMinutes ?: 8 * 60) }
+    var end by rememberSaveable { mutableStateOf(existing?.endMinutes ?: 23 * 60) }
+    var breakMin by rememberSaveable { mutableStateOf((existing?.breakMinutes ?: 60).toString()) }
+    var rate by rememberSaveable { mutableStateOf(plainMoney(existing?.rate ?: store.defaultRate)) }
+    var note by rememberSaveable { mutableStateOf(existing?.note ?: "") }
+    var lunch by rememberSaveable { mutableStateOf(existing?.mealLunch ?: ((existing?.mealCount ?: 0) >= 1)) }
+    var dinner by rememberSaveable { mutableStateOf(existing?.mealDinner ?: ((existing?.mealCount ?: 0) >= 2)) }
+    var pick by rememberSaveable { mutableStateOf("") } // ""/date/start/end
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val mealRate = existing?.mealRate ?: store.mealPerMeal
-    val preview = WorkRecord(date = date, startMinutes = start, endMinutes = end,
-        breakMinutes = breakMin.toIntOrNull() ?: 0, rate = rate.toDoubleOrNull() ?: 0.0,
-        mealRate = mealRate, mealLunch = lunch, mealDinner = dinner)
+
+    // ---- 校验：预览与落库共用同一组解析结果，不一致的兜底一律去掉 ----
+    val span = if (end == start) 0 else { var s = end - start; if (s < 0) s += 1440; s }
+    val breakParsed = breakMin.trim().toIntOrNull()
+    val rateParsed = parseMoneyInput(rate)
+    val errors = mutableListOf<String>()
+    if (end == start) errors.add("上下班时间相同，不能按 24 小时计算，请修改下班时间")
+    if (breakParsed == null) errors.add("休息时间请输入整数分钟")
+    else if (breakParsed < 0 || breakParsed > 1440) errors.add("休息时间不合理（0–1440 分钟）")
+    else if (span > 0 && breakParsed >= span) errors.add("休息时间不能大于或等于在岗时间（在岗 ${span} 分钟）")
+    if (rateParsed == null) errors.add("时薪不合法：请输入 0–${MAX_RATE.toInt()} 的数字（最多 2 位小数）")
+    val valid = errors.isEmpty()
+    val preview = if (valid) WorkRecord(date = date, startMinutes = start, endMinutes = end,
+        breakMinutes = breakParsed!!, rate = rateParsed!!,
+        mealRate = mealRate, mealLunch = lunch, mealDinner = dinner) else null
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(24.dp), color = Color.White) {
@@ -467,13 +688,19 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
                 }
                 Row(Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f).clickable { pick = "start" }) { Text("上班", color = SubInk, fontSize = 13.sp); Text(WorkRecord.timeText(start), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink) }
-                    Column(Modifier.weight(1f).clickable { pick = "end" }) { Text("下班", color = SubInk, fontSize = 13.sp); Text(WorkRecord.timeText(end) + if (end <= start) " (次日)" else "", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink) }
+                    Column(Modifier.weight(1f).clickable { pick = "end" }) {
+                        Text("下班", color = SubInk, fontSize = 13.sp)
+                        Text(WorkRecord.timeText(end) + when { end == start -> " (与上班相同)"; end < start -> " (次日)"; else -> "" },
+                            fontSize = 20.sp, fontWeight = FontWeight.Bold, color = if (end == start) DangerRed else Ink)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(breakMin, { breakMin = it.filter { c -> c.isDigit() } }, label = { Text("休息(分钟)") }, modifier = Modifier.weight(1f),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(breakMin, { breakMin = it.filter { c -> c.isDigit() }.take(4) }, label = { Text("休息(分钟)") }, modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true,
+                        isError = breakParsed == null || (span > 0 && (breakParsed ?: 0) >= span))
                     OutlinedTextField(rate, { rate = it }, label = { Text("时薪(元/小时)") }, modifier = Modifier.weight(1f),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true,
+                        isError = rateParsed == null)
                 }
                 Text("餐补（${money(mealRate)}/餐）", fontWeight = FontWeight.SemiBold, color = Ink)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -485,34 +712,50 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
                     Switch(dinner, { dinner = it }, colors = SwitchDefaults.colors(checkedTrackColor = BrandGreen))
                 }
                 OutlinedTextField(note, { note = it }, label = { Text("备注") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Text("工时 ${hoursText(preview.workMinutes)} 小时 · 工时工资 ${money(preview.workWage)}" +
-                    (if (preview.meals > 0) " · 餐补 ${preview.mealLabel} ${money(preview.mealWage)}" else "") +
-                    " · 合计 ${money(preview.wage)}", color = BrandGreen, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                if (preview != null) {
+                    Text("工时 ${hoursText(preview.workMinutes)} 小时 · 工时工资 ${moneyCents(preview.workWageCents)}" +
+                        (if (preview.meals > 0) " · 餐补 ${preview.mealLabel} ${moneyCents(preview.mealWageCents)}" else "") +
+                        " · 合计 ${moneyCents(preview.wageCents)}", color = BrandGreen, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                } else {
+                    errors.forEach { Text("⚠ $it", color = DangerRed, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (existing != null) OutlinedButton(onClick = { onDelete(existing) }, Modifier.weight(1f)) { Text("删除", color = Color(0xFFC0392B)) }
+                    if (existing != null) OutlinedButton(onClick = { confirmDelete = true }, Modifier.weight(1f)) { Text("删除", color = DangerRed) }
                     OutlinedButton(onClick = onDismiss, Modifier.weight(1f)) { Text("取消") }
                     Button(onClick = {
-                        onSave(WorkRecord(id = existing?.id ?: UUID.randomUUID().toString(), date = date, startMinutes = start, endMinutes = end,
-                            breakMinutes = breakMin.toIntOrNull() ?: 0, rate = rate.toDoubleOrNull() ?: store.defaultRate, note = note.trim(),
-                            mealCount = preview.meals, mealRate = mealRate, mealLunch = lunch, mealDinner = dinner))
-                    }, Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) { Text("保存") }
+                        // 与预览同一组解析值落库；校验不过按钮已禁用，这里再兜底
+                        if (valid) onSave(WorkRecord(id = existing?.id ?: UUID.randomUUID().toString(), date = date,
+                            startMinutes = start, endMinutes = end,
+                            breakMinutes = breakParsed!!, rate = rateParsed!!, note = note.trim(),
+                            mealCount = preview!!.meals, mealRate = mealRate, mealLunch = lunch, mealDinner = dinner))
+                    }, Modifier.weight(1f), enabled = valid,
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) { Text("保存") }
                 }
             }
         }
     }
+    if (confirmDelete && existing != null) {
+        AlertDialog(onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这条记录？") },
+            text = { Text("${existing.date} ${existing.startText}–${existing.endText} · ${moneyCents(existing.wageCents)}\n删除后无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete(existing) }) { Text("删除", color = DangerRed) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } })
+    }
     when (pick) {
         "date" -> {
             val state = rememberDatePickerState(initialSelectedDateMillis = date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli())
-            DatePickerDialog(onDismissRequest = { pick = null }, confirmButton = {
-                TextButton(onClick = { state.selectedDateMillis?.let { date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }; pick = null }) { Text("确定") }
-            }, dismissButton = { TextButton(onClick = { pick = null }) { Text("取消") } }) { DatePicker(state) }
+            DatePickerDialog(onDismissRequest = { pick = "" }, confirmButton = {
+                TextButton(onClick = { state.selectedDateMillis?.let { dateStr = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate().toString() }; pick = "" }) { Text("确定") }
+            }, dismissButton = { TextButton(onClick = { pick = "" }) { Text("取消") } }) { DatePicker(state) }
         }
         "start", "end" -> {
             val cur = if (pick == "start") start else end
             val state = rememberTimePickerState(initialHour = cur / 60, initialMinute = cur % 60, is24Hour = true)
-            AlertDialog(onDismissRequest = { pick = null },
-                confirmButton = { TextButton(onClick = { val v = state.hour * 60 + state.minute; if (pick == "start") start = v else end = v; pick = null }) { Text("确定") } },
-                dismissButton = { TextButton(onClick = { pick = null }) { Text("取消") } },
+            AlertDialog(onDismissRequest = { pick = "" },
+                confirmButton = { TextButton(onClick = { val v = state.hour * 60 + state.minute; if (pick == "start") start = v else end = v; pick = "" }) { Text("确定") } },
+                dismissButton = { TextButton(onClick = { pick = "" }) { Text("取消") } },
                 text = { TimePicker(state) })
         }
     }
@@ -520,18 +763,37 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
 
 @Composable
 fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit) {
-    var rate by remember { mutableStateOf(plainMoney(store.defaultRate)) }
-    var meal by remember { mutableStateOf(plainMoney(store.mealPerMeal)) }
-    Dialog(onDismissRequest = onDismiss) {
+    // 输入只改本地文本，失焦或点「完成」才校验落库，不再逐字写入
+    var rate by rememberSaveable { mutableStateOf(plainMoney(store.defaultRate)) }
+    var meal by rememberSaveable { mutableStateOf(plainMoney(store.mealPerMeal)) }
+    var rateError by rememberSaveable { mutableStateOf("") }
+    var mealError by rememberSaveable { mutableStateOf("") }
+    fun commitRate(): Boolean {
+        val v = parseMoneyInput(rate)
+        return if (v == null || v <= 0) { rateError = "默认时薪不合法：请输入大于 0、最多 2 位小数的数字"; false }
+        else { rateError = ""; rate = plainMoney(v); if (v != store.defaultRate) store.applyRate(v); true }
+    }
+    fun commitMeal(): Boolean {
+        val v = parseMoneyInput(meal)
+        return if (v == null) { mealError = "每餐餐补不合法：请输入 0–${MAX_RATE.toInt()}、最多 2 位小数的数字"; false }
+        else { mealError = ""; meal = plainMoney(v); if (v != store.mealPerMeal) store.applyMeal(v); true }
+    }
+    Dialog(onDismissRequest = onDismiss) { // 点外面关闭 = 放弃未确认的输入
         Surface(shape = RoundedCornerShape(24.dp), color = Color.White) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
                 Text("工资设置", fontWeight = FontWeight.SemiBold, color = Ink)
-                OutlinedTextField(rate, { rate = it; it.toDoubleOrNull()?.let { v -> store.applyRate(v) } }, label = { Text("默认时薪(元/小时)") },
-                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
-                OutlinedTextField(meal, { meal = it; it.toDoubleOrNull()?.let { v -> store.applyMeal(v) } }, label = { Text("每餐餐补(元/餐)") },
-                    modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
-                Text("记工时勾选中餐/晚餐（默认 9 元/餐）", color = SubInk, fontSize = 13.sp)
+                OutlinedTextField(rate, { rate = it; rateError = "" }, label = { Text("默认时薪(元/小时)") },
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused && rate != plainMoney(store.defaultRate)) commitRate() },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true,
+                    isError = rateError.isNotEmpty(),
+                    supportingText = { if (rateError.isNotEmpty()) Text(rateError, color = DangerRed) })
+                OutlinedTextField(meal, { meal = it; mealError = "" }, label = { Text("每餐餐补(元/餐)") },
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused && meal != plainMoney(store.mealPerMeal)) commitMeal() },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true,
+                    isError = mealError.isNotEmpty(),
+                    supportingText = { if (mealError.isNotEmpty()) Text(mealError, color = DangerRed) })
+                Text("记工时勾选中餐/晚餐（默认 9 元/餐）。输入后移开焦点或点「完成」才保存。", color = SubInk, fontSize = 13.sp)
                 Text("每日列表显示", fontWeight = FontWeight.SemiBold, color = Ink)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1 to "最近1天", 3 to "最近3天", 7 to "最近7天", 0 to "全部").forEach { (v, label) ->
@@ -541,10 +803,11 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
                 Text("数据（${store.records.size} 条记录）", fontWeight = FontWeight.SemiBold, color = Ink)
                 OutlinedButton(onClick = onExportBackup, Modifier.fillMaxWidth()) { Text("导出备份文件") }
                 OutlinedButton(onClick = onImportBackup, Modifier.fillMaxWidth()) { Text("导入备份文件") }
-                OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出本月 CSV") }
-                Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
-                Text("工时账本安卓版 1.0.0 · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
-                Button(onClick = onDismiss, Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) { Text("完成") }
+                OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出 CSV（选月份）") }
+                Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
+                Text("工时账本安卓版 $APP_VERSION · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
+                Button(onClick = { if (commitRate() && commitMeal()) onDismiss() }, Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) { Text("完成") }
             }
         }
     }
