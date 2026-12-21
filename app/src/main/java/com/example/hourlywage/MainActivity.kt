@@ -164,17 +164,17 @@ class Store(ctx: Context) {
     fun add(r: WorkRecord) { records = records + r; save() }
     fun update(r: WorkRecord) { records = if (records.any { it.id == r.id }) records.map { if (it.id == r.id) r else it } else records + r; save() }
     fun delete(r: WorkRecord) { records = records.filter { it.id != r.id }; save() }
-    fun setRate(v: Double) { defaultRate = v; prefs.edit().putFloat("rate", v.toFloat()).apply() }
-    fun setMeal(v: Double) { mealPerMeal = v; prefs.edit().putFloat("meal", v.toFloat()).apply() }
-    fun setListDays(v: Int) { listDays = v; prefs.edit().putInt("listDays", v).apply() }
+    fun applyRate(v: Double) { defaultRate = v; prefs.edit().putFloat("rate", v.toFloat()).apply() }
+    fun applyMeal(v: Double) { mealPerMeal = v; prefs.edit().putFloat("meal", v.toFloat()).apply() }
+    fun applyListDays(v: Int) { listDays = v; prefs.edit().putInt("listDays", v).apply() }
     fun importMerge(text: String): Triple<Int, Int, Int>? {
         val res = BackupJson.import(text) ?: return null
         val existing = records.map { it.id.lowercase() }.toSet()
         val missing = res.records.filter { it.id.lowercase() !in existing }
         if (missing.isNotEmpty()) { records = records + missing; save() }
-        res.rate?.takeIf { it > 0 }?.let { setRate(it) }
-        res.listDays?.takeIf { it in listOf(0, 1, 3, 7) }?.let { setListDays(it) }
-        res.meal?.takeIf { it > 0 }?.let { setMeal(it) }
+        res.rate?.takeIf { it > 0 }?.let { applyRate(it) }
+        res.listDays?.takeIf { it in listOf(0, 1, 3, 7) }?.let { applyListDays(it) }
+        res.meal?.takeIf { it > 0 }?.let { applyMeal(it) }
         return Triple(missing.size, res.records.size - missing.size, res.records.size)
     }
 }
@@ -527,15 +527,15 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
                 Text("工资设置", fontWeight = FontWeight.SemiBold, color = Ink)
-                OutlinedTextField(rate, { rate = it; it.toDoubleOrNull()?.let { v -> store.setRate(v) } }, label = { Text("默认时薪(元/小时)") },
+                OutlinedTextField(rate, { rate = it; it.toDoubleOrNull()?.let { v -> store.applyRate(v) } }, label = { Text("默认时薪(元/小时)") },
                     modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
-                OutlinedTextField(meal, { meal = it; it.toDoubleOrNull()?.let { v -> store.setMeal(v) } }, label = { Text("每餐餐补(元/餐)") },
+                OutlinedTextField(meal, { meal = it; it.toDoubleOrNull()?.let { v -> store.applyMeal(v) } }, label = { Text("每餐餐补(元/餐)") },
                     modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
                 Text("记工时勾选中餐/晚餐（默认 9 元/餐）", color = SubInk, fontSize = 13.sp)
                 Text("每日列表显示", fontWeight = FontWeight.SemiBold, color = Ink)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1 to "最近1天", 3 to "最近3天", 7 to "最近7天", 0 to "全部").forEach { (v, label) ->
-                        FilterChip(selected = store.listDays == v, onClick = { store.setListDays(v) }, label = { Text(label) })
+                        FilterChip(selected = store.listDays == v, onClick = { store.applyListDays(v) }, label = { Text(label) })
                     }
                 }
                 Text("数据（${store.records.size} 条记录）", fontWeight = FontWeight.SemiBold, color = Ink)
