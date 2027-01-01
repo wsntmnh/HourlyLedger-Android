@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -452,6 +453,10 @@ class Store(ctx: Context) {
     var defaultRate: Double by mutableStateOf(loadDouble("rate", 26.0)); private set
     var mealPerMeal: Double by mutableStateOf(loadDouble("meal", 9.0)); private set
     var listDays: Int by mutableStateOf(try { prefs.getInt("listDays", 3) } catch (e: Exception) { 3 }); private set
+    /** 我的姓名：导入工时表比对时自动定位自己那一行 */
+    var myName: String by mutableStateOf(try { prefs.getString("myName", "") ?: "" } catch (e: Exception) { "" }); private set
+    /** 上次比对选中的行标签，下次导入优先沿用（姓名匹配优先于它） */
+    var lastCompareRow: String by mutableStateOf(try { prefs.getString("lastCompareRow", "") ?: "" } catch (e: Exception) { "" }); private set
 
     /** Double 精度存储（Long bits）；兼容旧版 Float，写入时同步旧键方便降级 */
     private fun loadDouble(key: String, def: Double): Double {
@@ -520,6 +525,8 @@ class Store(ctx: Context) {
     fun applyRate(v: Double) { defaultRate = v; saveDouble("rate", v) }
     fun applyMeal(v: Double) { mealPerMeal = v; saveDouble("meal", v) }
     fun applyListDays(v: Int) { listDays = v; prefs.edit().putInt("listDays", v).apply() }
+    fun applyMyName(v: String) { myName = v.trim(); prefs.edit().putString("myName", myName).apply() }
+    fun applyLastCompareRow(v: String) { lastCompareRow = v; prefs.edit().putString("lastCompareRow", v).apply() }
 
     data class ImportOutcome(val added: Int, val skipped: Int, val totalValid: Int, val invalid: Int)
     fun importMerge(text: String): ImportOutcome? {
@@ -573,6 +580,7 @@ fun App(store: Store) {
     var csvMode by rememberSaveable { mutableStateOf("DETAIL") } // DETAIL 明细 / TABLE 横向工时表 / IMAGE 工时表图片
     var showImageAction by rememberSaveable { mutableStateOf(false) } // 图片导出：保存到相册/分享 二选一
     var imageScope by rememberSaveable { mutableStateOf("ALL") } // 待导出图片的范围 ALL 或 yyyy-MM
+    var compareTable by remember { mutableStateOf<ImportedTable?>(null) } // 导入待比对的工时表
 
     fun openNewEditor() { editorId = ""; editorSession++; showEditor = true }
     fun openEditEditor(r: WorkRecord) { editorId = r.id; editorSession++; showEditor = true }
@@ -641,6 +649,32 @@ fun App(store: Store) {
                        (if (r.invalid > 0) "，损坏跳过 ${r.invalid} 条" else "") + "（共 ${r.totalValid + r.invalid} 条）")
         } catch (e: Exception) { toast("导入失败") }
     }
+    val importCompareFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) try {
+            var displayName = "工时表"
+            try {
+                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+            } catch (e: Exception) { }
+            val bytes = ctx.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = java.io.ByteArrayOutputStream(); val chunk = ByteArray(65536)
+                var total = 0
+                while (true) {
+                    val n = input.read(chunk); if (n < 0) break
+                    total += n
+                    if (total > 20 * 1024 * 1024) throw IllegalArgumentException("文件太大（超过 20MB）")
+                    buf.write(chunk, 0, n)
+                }
+                buf.toByteArray()
+            } ?: throw IllegalArgumentException("文件读取失败")
+            compareTable = TableImport.parse(bytes, displayName)
+        } catch (e: IllegalArgumentException) { toast(e.message ?: "导入失败") }
+        catch (e: Exception) { toast("导入失败，请确认是 Excel(.xlsx) 或 CSV 工时表") }
+    }
+    fun launchImportCompare() = importCompareFile.launch(arrayOf(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "text/csv", "text/comma-separated-values", "*/*"))
     fun backupName(): String = "工时账本备份-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm")) + ".json"
     fun startCsv(scope: String) {
         csvScope = scope; showCsvPicker = false
@@ -668,6 +702,7 @@ fun App(store: Store) {
                             DropdownMenuItem(text = { Text("导出明细 CSV（选月份）") }, onClick = { showMenu = false; csvMode = "DETAIL"; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出工时表（横向，选月份）") }, onClick = { showMenu = false; csvMode = "TABLE"; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出工时表图片（选月份）") }, onClick = { showMenu = false; csvMode = "IMAGE"; showCsvPicker = true })
+                            DropdownMenuItem(text = { Text("导入工时表比对（Excel/CSV）") }, onClick = { showMenu = false; launchImportCompare() })
                             DropdownMenuItem(text = { Text("导出备份文件") }, onClick = { showMenu = false; exportBackup.launch(backupName()) })
                             DropdownMenuItem(text = { Text("导入备份文件") }, onClick = { showMenu = false; importBackup.launch(arrayOf("application/json", "*/*")) })
                             DropdownMenuItem(text = { Text("记一笔工时") }, onClick = { showMenu = false; openNewEditor() })
@@ -848,8 +883,14 @@ fun App(store: Store) {
                 onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) },
                 onExportCsv = { showSettings = false; csvMode = "DETAIL"; showCsvPicker = true },
                 onExportTableCsv = { showSettings = false; csvMode = "TABLE"; showCsvPicker = true },
-                onExportTableImage = { showSettings = false; csvMode = "IMAGE"; showCsvPicker = true })
+                onExportTableImage = { showSettings = false; csvMode = "IMAGE"; showCsvPicker = true },
+                onImportCompare = { showSettings = false; launchImportCompare() })
         }
+    }
+    compareTable?.let { table ->
+        CompareDialog(store, table, month,
+            onDismiss = { compareTable = null },
+            onReimport = { compareTable = null; launchImportCompare() })
     }
 }
 
@@ -1048,8 +1089,9 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
 }
 
 @Composable
-fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit, onExportTableCsv: () -> Unit, onExportTableImage: () -> Unit) {
+fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit, onExportTableCsv: () -> Unit, onExportTableImage: () -> Unit, onImportCompare: () -> Unit) {
     // 输入只改本地文本，失焦或点「完成」才校验落库，不再逐字写入
+    var myName by rememberSaveable { mutableStateOf(store.myName) }
     var rate by rememberSaveable { mutableStateOf(plainMoney(store.defaultRate)) }
     var meal by rememberSaveable { mutableStateOf(plainMoney(store.mealPerMeal)) }
     var rateError by rememberSaveable { mutableStateOf("") }
@@ -1068,6 +1110,11 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
         Surface(shape = RoundedCornerShape(24.dp), color = Color.White) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("设置", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text("我的姓名", fontWeight = FontWeight.SemiBold, color = Ink)
+                OutlinedTextField(myName, { myName = it }, label = { Text("我的姓名（导入工时表比对自动定位）") },
+                    modifier = Modifier.fillMaxWidth().onFocusChanged {
+                        if (!it.isFocused && myName.trim() != store.myName) store.applyMyName(myName)
+                    }, singleLine = true)
                 Text("工资设置", fontWeight = FontWeight.SemiBold, color = Ink)
                 OutlinedTextField(rate, { rate = it; rateError = "" }, label = { Text("默认时薪(元/小时)") },
                     modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused && rate != plainMoney(store.defaultRate)) commitRate() },
@@ -1092,9 +1139,13 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
                 OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出明细 CSV（选月份）") }
                 OutlinedButton(onClick = onExportTableCsv, Modifier.fillMaxWidth()) { Text("导出工时表（横向，选月份）") }
                 OutlinedButton(onClick = onExportTableImage, Modifier.fillMaxWidth()) { Text("导出工时表图片（选月份）") }
+                OutlinedButton(onClick = onImportCompare, Modifier.fillMaxWidth()) { Text("导入工时表比对（Excel/CSV）") }
                 Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
                 Text("工时账本安卓版 $APP_VERSION · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
-                Button(onClick = { if (commitRate() && commitMeal()) onDismiss() }, Modifier.fillMaxWidth(),
+                Button(onClick = {
+                    if (myName.trim() != store.myName) store.applyMyName(myName)
+                    if (commitRate() && commitMeal()) onDismiss()
+                }, Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) { Text("完成") }
             }
         }
