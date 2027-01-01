@@ -1,15 +1,22 @@
 package com.example.hourlywage
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -54,7 +61,7 @@ import kotlin.math.max
 import kotlin.math.roundToLong
 
 // ---------- 常量 ----------
-const val APP_VERSION = "1.2.1"
+const val APP_VERSION = "1.2.2"
 const val MAX_RATE = 10000.0 // 时薪/餐补上限（元），超过视为输入错误
 
 // ---------- 数据模型（与 iOS 2.46 字段一致） ----------
@@ -363,15 +370,15 @@ object HoursTableImage {
         return bitmap
     }
 
-    /** 渲染并经系统分享发出 PNG（可存相册/发微信等）；无数据或失败返回提示文案，成功返回 null */
+    /** 渲染并经系统分享发出 PNG（发微信等）；无数据或失败返回提示文案，成功返回 null */
     fun share(ctx: Context, records: List<WorkRecord>, scope: String): String? {
         val bitmap = try { render(records, scope) } catch (e: Exception) { null }
             ?: return if (records.isEmpty()) "所选范围还没有记录" else "图片生成失败"
         return try {
             val dir = File(ctx.cacheDir, "shared").apply { mkdirs() }
             val file = File(dir, if (scope == "ALL") "工时表_全部.png" else "工时表_$scope.png")
-            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            bitmap.recycle()
+            val ok = FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            if (!ok) return "图片生成失败"
             val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/png"
@@ -381,6 +388,57 @@ object HoursTableImage {
             ctx.startActivity(Intent.createChooser(intent, "分享工时表图片"))
             null
         } catch (e: Exception) { "图片分享失败" }
+        finally { bitmap.recycle() }
+    }
+
+    /**
+     * 直接保存 PNG 到系统相册（Pictures/工时账本），返回提示文案（成功/失败都给）。
+     * Android 10+ 走 MediaStore 免存储权限；Android 8/9 调用前须已拿到
+     * WRITE_EXTERNAL_STORAGE（Manifest 已限 maxSdk 28）。无记录不生成空图。
+     */
+    fun saveToGallery(ctx: Context, records: List<WorkRecord>, scope: String): String {
+        val bitmap = try { render(records, scope) } catch (e: Exception) { null }
+            ?: return if (records.isEmpty()) "所选范围还没有记录" else "图片生成失败"
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+        val name = (if (scope == "ALL") "工时表_全部" else "工时表_$scope") + "_$stamp.png"
+        val resolver = ctx.contentResolver
+        var uri: Uri? = null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/工时账本")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_PICTURES), "工时账本")
+                    if (!dir.exists()) dir.mkdirs()
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Images.Media.DATA, File(dir, name).absolutePath)
+                }
+            }
+            uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return "保存到相册失败"
+            val ok = resolver.openOutputStream(uri)?.use {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+            } ?: false
+            if (!ok) {
+                resolver.delete(uri, null, null)
+                return "保存到相册失败"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            "已保存到相册（Pictures/工时账本）"
+        } catch (e: Exception) {
+            uri?.let { try { resolver.delete(it, null, null) } catch (ignored: Exception) {} }
+            "保存到相册失败"
+        } finally { bitmap.recycle() }
     }
 }
 
@@ -513,6 +571,8 @@ fun App(store: Store) {
     var showCsvPicker by rememberSaveable { mutableStateOf(false) }
     var csvScope by rememberSaveable { mutableStateOf("ALL") } // ALL 或 yyyy-MM
     var csvMode by rememberSaveable { mutableStateOf("DETAIL") } // DETAIL 明细 / TABLE 横向工时表 / IMAGE 工时表图片
+    var showImageAction by rememberSaveable { mutableStateOf(false) } // 图片导出：保存到相册/分享 二选一
+    var imageScope by rememberSaveable { mutableStateOf("ALL") } // 待导出图片的范围 ALL 或 yyyy-MM
 
     fun openNewEditor() { editorId = ""; editorSession++; showEditor = true }
     fun openEditEditor(r: WorkRecord) { editorId = r.id; editorSession++; showEditor = true }
@@ -529,6 +589,23 @@ fun App(store: Store) {
     val allMonthOptions = (store.records.map { YearMonth.from(it.date) }.toSet() + YearMonth.now()).sortedDescending()
 
     fun toast(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
+    fun imageRecords(scope: String) = if (scope == "ALL") store.records
+        else store.records.filter { YearMonth.from(it.date).toString() == scope }
+    fun doSaveImageToGallery(scope: String) =
+        toast(HoursTableImage.saveToGallery(ctx, imageRecords(scope), scope))
+    // 仅 Android 8/9 保存到相册需运行时存储权限；10+ 不走这里
+    val saveGalleryPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) doSaveImageToGallery(imageScope)
+        else toast("未授权存储权限，无法保存到相册，可用「分享图片」保存")
+    }
+    fun saveImageToGallery(scope: String) {
+        imageScope = scope
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED) doSaveImageToGallery(scope)
+        else saveGalleryPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
     val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
         if (uri != null) try {
             ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.export(store.records, store.defaultRate, store.listDays, store.mealPerMeal).toByteArray()) }
@@ -570,11 +647,7 @@ fun App(store: Store) {
         val count = if (scope == "ALL") store.records.size
                     else store.records.count { YearMonth.from(it.date).toString() == scope }
         if (count == 0) toast("所选范围还没有记录")
-        else if (csvMode == "IMAGE") {
-            val recs = if (scope == "ALL") store.records
-                       else store.records.filter { YearMonth.from(it.date).toString() == scope }
-            HoursTableImage.share(ctx, recs, scope)?.let { toast(it) }
-        }
+        else if (csvMode == "IMAGE") { imageScope = scope; showImageAction = true }
         else if (csvMode == "TABLE") exportCsv.launch(if (scope == "ALL") "工时表_全部.csv" else "工时表_$scope.csv")
         else exportCsv.launch(if (scope == "ALL") "工时工资_全部.csv" else "工时工资_$scope.csv")
     }
@@ -729,6 +802,30 @@ fun App(store: Store) {
             },
             confirmButton = {},
             dismissButton = { TextButton(onClick = { showCsvPicker = false }) { Text("取消") } })
+    }
+
+    if (showImageAction) {
+        AlertDialog(onDismissRequest = { showImageAction = false },
+            title = { Text("导出工时表图片") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(if (imageScope == "ALL") "全部月份工时表图片" else "$imageScope 工时表图片",
+                        color = SubInk, fontSize = 14.sp)
+                    Button(onClick = { showImageAction = false; saveImageToGallery(imageScope) },
+                        Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)) {
+                        Text("保存到相册", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(onClick = {
+                        showImageAction = false
+                        HoursTableImage.share(ctx, imageRecords(imageScope), imageScope)?.let { toast(it) }
+                    }, Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp)) {
+                        Text("分享图片", fontSize = 16.sp)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showImageAction = false }) { Text("取消") } })
     }
 
     if (showEditor) {
