@@ -316,7 +316,8 @@ object TableImport {
 }
 
 private data class DayCmp(val day: Int, val ledger: Double?, val tableVal: Double?,
-                          val diff: Double, val consistent: Boolean, val singleSide: String?)
+                          val diff: Double, val consistent: Boolean, val singleSide: String?,
+                          val onlyRest: Boolean = false)
 
 fun fmtHours(v: Double?): String {
     if (v == null) return "—"
@@ -392,20 +393,24 @@ fun CompareDialog(
                     }
                 } else {
                     val row = table.rows[selected]
-                    val ledgerByDay = store.records
+                    val monthRecsByDay = store.records
                         .filter { YearMonth.from(it.date) == month }
                         .groupBy { it.date.dayOfMonth }
+                    val ledgerByDay = monthRecsByDay
                         .mapValues { (_, recs) -> recs.sumOf { it.workMinutes } / 60.0 }
                     val days = (1..month.lengthOfMonth()).map { d ->
                         val ledger = ledgerByDay[d]
                         val tv = row.days[d]
+                        val onlyRest = monthRecsByDay[d]?.all { it.isRestDay } == true
                         val diff = (ledger ?: 0.0) - (tv ?: 0.0)
+                        // 休息日账本为 0：表为空/「休」/0 都算一致；表有工时才算差异
                         val single = when {
-                            ledger != null && tv == null && ledger > 0.005 -> "账本有·表无"
+                            onlyRest && tv != null && tv > 0.005 -> "休息·表有"
+                            !onlyRest && ledger != null && tv == null && ledger > 0.005 -> "账本有·表无"
                             ledger == null && tv != null && tv > 0.005 -> "表有·账本无"
                             else -> null
                         }
-                        DayCmp(d, ledger, tv, diff, abs(diff) <= 0.011 && single == null, single)
+                        DayCmp(d, ledger, tv, diff, abs(diff) <= 0.011 && single == null, single, onlyRest)
                     }
                     val diffDays = days.count { !it.consistent }
                     val ledgerTotal = ledgerByDay.values.sum()
@@ -460,7 +465,9 @@ fun CompareDialog(
                                     color = if (dc.consistent) Ink else DangerRed,
                                     fontWeight = if (dc.consistent) FontWeight.Normal else FontWeight.Bold,
                                     fontSize = 14.sp)
-                                Text(fmtHours(dc.ledger), Modifier.weight(1f), color = Ink, fontSize = 14.sp)
+                                Text(if (dc.onlyRest) "休" else fmtHours(dc.ledger), Modifier.weight(1f),
+                                    color = if (dc.onlyRest) Color(0xFFB7791F) else Ink, fontSize = 14.sp,
+                                    fontWeight = if (dc.onlyRest) FontWeight.Bold else FontWeight.Normal)
                                 Text(fmtHours(dc.tableVal), Modifier.weight(1f), color = Ink, fontSize = 14.sp)
                                 Text(when {
                                     dc.consistent -> "一致"
