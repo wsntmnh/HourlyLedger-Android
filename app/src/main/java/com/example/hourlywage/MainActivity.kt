@@ -45,7 +45,7 @@ import kotlin.math.max
 import kotlin.math.roundToLong
 
 // ---------- 常量 ----------
-const val APP_VERSION = "1.1.0"
+const val APP_VERSION = "1.2.0"
 const val MAX_RATE = 10000.0 // 时薪/餐补上限（元），超过视为输入错误
 
 // ---------- 数据模型（与 iOS 2.46 字段一致） ----------
@@ -214,6 +214,33 @@ object BackupJson {
         }
         return "\uFEFF" + lines.joinToString("\r\n")
     }
+    /** 每日合计 CSV：按天聚合，一天一行（日期升序），末尾合计行；金额以分精确汇总 */
+    fun dailyCsv(records: List<WorkRecord>): String {
+        val lines = mutableListOf("日期,工时(小时),工时工资(元),餐数,餐补(元),当天合计(元),记录数")
+        val byDay = records.groupBy { it.date }.entries.sortedBy { it.key }
+        var totalMinutes = 0
+        var totalWorkCents = 0L
+        var totalMeals = 0
+        var totalMealCents = 0L
+        var totalCents = 0L
+        var totalCount = 0
+        byDay.forEach { (date, recs) ->
+            val minutes = recs.sumOf { it.workMinutes }
+            val workCents = recs.sumOf { it.workWageCents }
+            val meals = recs.sumOf { it.meals }
+            val mealCents = recs.sumOf { it.mealWageCents }
+            val cents = recs.sumOf { it.wageCents }
+            lines.add(listOf(date.toString(), hoursText(minutes), plainMoneyCents(workCents),
+                meals.toString(), plainMoneyCents(mealCents), plainMoneyCents(cents),
+                recs.size.toString()).joinToString(","))
+            totalMinutes += minutes; totalWorkCents += workCents; totalMeals += meals
+            totalMealCents += mealCents; totalCents += cents; totalCount += recs.size
+        }
+        lines.add(listOf("合计", hoursText(totalMinutes), plainMoneyCents(totalWorkCents),
+            totalMeals.toString(), plainMoneyCents(totalMealCents), plainMoneyCents(totalCents),
+            totalCount.toString()).joinToString(","))
+        return "\uFEFF" + lines.joinToString("\r\n")
+    }
 }
 
 // ---------- 存储 ----------
@@ -344,6 +371,7 @@ fun App(store: Store) {
     var showMonthMenu by remember { mutableStateOf(false) }
     var showCsvPicker by rememberSaveable { mutableStateOf(false) }
     var csvScope by rememberSaveable { mutableStateOf("ALL") } // ALL 或 yyyy-MM
+    var csvMode by rememberSaveable { mutableStateOf("DETAIL") } // DETAIL 明细 / DAILY 每日合计
 
     fun openNewEditor() { editorId = ""; editorSession++; showEditor = true }
     fun openEditEditor(r: WorkRecord) { editorId = r.id; editorSession++; showEditor = true }
@@ -377,8 +405,13 @@ fun App(store: Store) {
             val recs = (if (csvScope == "ALL") store.records
                         else store.records.filter { YearMonth.from(it.date).toString() == csvScope })
                 .sortedWith(compareByDescending<WorkRecord> { it.date }.thenBy { it.startMinutes })
-            ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.csv(recs).toByteArray()) }
-            toast("CSV 已导出（${recs.size} 条）")
+            if (csvMode == "DAILY") {
+                ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.dailyCsv(recs).toByteArray()) }
+                toast("每日合计已导出（${recs.map { it.date }.toSet().size} 天）")
+            } else {
+                ctx.contentResolver.openOutputStream(uri)?.use { it.write(BackupJson.csv(recs).toByteArray()) }
+                toast("CSV 已导出（${recs.size} 条）")
+            }
         } catch (e: Exception) { toast("导出失败") }
     }
     val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -396,6 +429,7 @@ fun App(store: Store) {
         val count = if (scope == "ALL") store.records.size
                     else store.records.count { YearMonth.from(it.date).toString() == scope }
         if (count == 0) toast("所选范围还没有记录")
+        else if (csvMode == "DAILY") exportCsv.launch(if (scope == "ALL") "工时每日合计_全部.csv" else "工时每日合计_$scope.csv")
         else exportCsv.launch(if (scope == "ALL") "工时工资_全部.csv" else "工时工资_$scope.csv")
     }
 
@@ -412,7 +446,8 @@ fun App(store: Store) {
                     Box {
                         IconBtn("···") { showMenu = true }
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                            DropdownMenuItem(text = { Text("导出 CSV（选月份）") }, onClick = { showMenu = false; showCsvPicker = true })
+                            DropdownMenuItem(text = { Text("导出明细 CSV（选月份）") }, onClick = { showMenu = false; csvMode = "DETAIL"; showCsvPicker = true })
+                            DropdownMenuItem(text = { Text("导出每日合计（选月份）") }, onClick = { showMenu = false; csvMode = "DAILY"; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出备份文件") }, onClick = { showMenu = false; exportBackup.launch(backupName()) })
                             DropdownMenuItem(text = { Text("导入备份文件") }, onClick = { showMenu = false; importBackup.launch(arrayOf("application/json", "*/*")) })
                             DropdownMenuItem(text = { Text("记一笔工时") }, onClick = { showMenu = false; openNewEditor() })
@@ -528,14 +563,15 @@ fun App(store: Store) {
 
     if (showCsvPicker) {
         AlertDialog(onDismissRequest = { showCsvPicker = false },
-            title = { Text("导出 CSV：选择月份") },
+            title = { Text(if (csvMode == "DAILY") "导出每日合计：选择月份" else "导出明细 CSV：选择月份") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text("全部记录（${store.records.size} 条）", color = Ink, fontSize = 16.sp,
+                    Text(if (csvMode == "DAILY") "全部记录（${store.records.map { it.date }.toSet().size} 天）" else "全部记录（${store.records.size} 条）", color = Ink, fontSize = 16.sp,
                         modifier = Modifier.fillMaxWidth().clickable { startCsv("ALL") }.padding(vertical = 12.dp))
                     allMonthOptions.forEach { m ->
-                        val count = store.records.count { YearMonth.from(it.date) == m }
-                        Text("${m.year} 年 ${m.monthValue} 月（$count 条）", color = Ink, fontSize = 16.sp,
+                        val monthRecs = store.records.filter { YearMonth.from(it.date) == m }
+                        val countText = if (csvMode == "DAILY") "${monthRecs.map { it.date }.toSet().size} 天" else "${monthRecs.size} 条"
+                        Text("${m.year} 年 ${m.monthValue} 月（$countText）", color = Ink, fontSize = 16.sp,
                             modifier = Modifier.fillMaxWidth().clickable { startCsv(m.toString()) }.padding(vertical = 12.dp))
                     }
                 }
@@ -562,7 +598,8 @@ fun App(store: Store) {
             SettingsDialog(store, onDismiss = { showSettings = false },
                 onExportBackup = { exportBackup.launch(backupName()) },
                 onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) },
-                onExportCsv = { showSettings = false; showCsvPicker = true })
+                onExportCsv = { showSettings = false; csvMode = "DETAIL"; showCsvPicker = true },
+                onExportDailyCsv = { showSettings = false; csvMode = "DAILY"; showCsvPicker = true })
         }
     }
 }
@@ -762,7 +799,7 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
 }
 
 @Composable
-fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit) {
+fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit, onExportDailyCsv: () -> Unit) {
     // 输入只改本地文本，失焦或点「完成」才校验落库，不再逐字写入
     var rate by rememberSaveable { mutableStateOf(plainMoney(store.defaultRate)) }
     var meal by rememberSaveable { mutableStateOf(plainMoney(store.mealPerMeal)) }
@@ -803,7 +840,8 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
                 Text("数据（${store.records.size} 条记录）", fontWeight = FontWeight.SemiBold, color = Ink)
                 OutlinedButton(onClick = onExportBackup, Modifier.fillMaxWidth()) { Text("导出备份文件") }
                 OutlinedButton(onClick = onImportBackup, Modifier.fillMaxWidth()) { Text("导入备份文件") }
-                OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出 CSV（选月份）") }
+                OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出明细 CSV（选月份）") }
+                OutlinedButton(onClick = onExportDailyCsv, Modifier.fillMaxWidth()) { Text("导出每日合计（选月份）") }
                 Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
                 Text("工时账本安卓版 $APP_VERSION · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
                 Button(onClick = { if (commitRate() && commitMeal()) onDismiss() }, Modifier.fillMaxWidth(),
