@@ -1,9 +1,18 @@
 package com.example.hourlywage
 
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -45,7 +54,7 @@ import kotlin.math.max
 import kotlin.math.roundToLong
 
 // ---------- 常量 ----------
-const val APP_VERSION = "1.2.0"
+const val APP_VERSION = "1.2.1"
 const val MAX_RATE = 10000.0 // 时薪/餐补上限（元），超过视为输入错误
 
 // ---------- 数据模型（与 iOS 2.46 字段一致） ----------
@@ -234,6 +243,147 @@ object BackupJson {
     }
 }
 
+/**
+ * 横向工时表图片（PNG）：内容与 hoursTableCsv 一致——列 月份/1日~31日/合计(小时)，
+ * 一行一个月份（升序），每天工时填对应日列（同日多条相加），无记录留空、
+ * 不存在日期灰底，末列该月总工时。横向宽图高清渲染，31 列全显示不截断。
+ */
+object HoursTableImage {
+    private const val PAD = 48f
+    private const val MONTH_W = 216f
+    private const val DAY_W = 94f
+    private const val TOTAL_W = 188f
+    private const val HEADER_H = 88f
+    private const val ROW_H = 78f
+    private const val TITLE_H = 176f
+    private const val FOOTER_H = 72f
+
+    /** scope 为 "ALL" 或 yyyy-MM；无数据返回 null */
+    fun render(records: List<WorkRecord>, scope: String): Bitmap? {
+        val byMonth = records.groupBy { YearMonth.from(it.date) }.entries.sortedBy { it.key }
+        if (byMonth.isEmpty()) return null
+
+        val tableW = MONTH_W + DAY_W * 31 + TOTAL_W
+        val width = (PAD * 2 + tableW).toInt()
+        val height = (TITLE_H + HEADER_H + ROW_H * byMonth.size + FOOTER_H + PAD).toInt()
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(0xFFFFFFFF.toInt())
+
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1.6f; color = 0xFFD5E2DC.toInt()
+        }
+        val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER; color = 0xFF17302B.toInt()
+        }
+
+        // 标题：含年月/工时表；副标题注明单位与范围
+        val first = byMonth.first().key; val last = byMonth.last().key
+        val title = if (scope == "ALL") "工时表（全部月份）"
+                    else "${first.year}年${first.monthValue}月 工时表"
+        val subtitle = if (scope == "ALL" && first != last)
+            "${first.year}年${first.monthValue}月 – ${last.year}年${last.monthValue}月 · 共 ${byMonth.size} 个月 · 单位：小时"
+            else "单位：小时"
+        text.textAlign = Paint.Align.LEFT
+        text.typeface = Typeface.DEFAULT_BOLD; text.textSize = 58f; text.color = 0xFF0E3B33.toInt()
+        canvas.drawText(title, PAD, PAD + 58f, text)
+        text.typeface = Typeface.DEFAULT; text.textSize = 32f; text.color = 0xFF6B7F7A.toInt()
+        canvas.drawText(subtitle, PAD, PAD + 58f + 52f, text)
+
+        val left = PAD
+        val top = TITLE_H
+        val colX = FloatArray(34) // 34 条竖线：月份列 + 31 日列 + 合计列
+        colX[0] = left; colX[1] = left + MONTH_W
+        for (d in 1..31) colX[1 + d] = left + MONTH_W + DAY_W * d
+        colX[33] = left + tableW
+
+        fun cellText(s: String, cx: Float, rowTop: Float, rowH: Float) {
+            val baseline = rowTop + rowH / 2f - (text.descent() + text.ascent()) / 2f
+            canvas.drawText(s, cx, baseline, text)
+        }
+        fun fillCell(col: Int, rowTop: Float, rowH: Float, color: Int) {
+            fill.color = color
+            canvas.drawRect(RectF(colX[col], rowTop, colX[col + 1], rowTop + rowH), fill)
+        }
+
+        // 表头：深绿底白字
+        fill.color = 0xFF0E3B33.toInt()
+        canvas.drawRect(RectF(left, top, left + tableW, top + HEADER_H), fill)
+        text.textAlign = Paint.Align.CENTER
+        text.typeface = Typeface.DEFAULT_BOLD; text.color = 0xFFFFFFFF.toInt(); text.textSize = 34f
+        cellText("月份", (colX[0] + colX[1]) / 2f, top, HEADER_H)
+        for (d in 1..31) cellText("${d}日", (colX[d] + colX[d + 1]) / 2f, top, HEADER_H)
+        text.textSize = 32f
+        cellText("合计(小时)", (colX[32] + colX[33]) / 2f, top, HEADER_H)
+
+        // 数据行
+        byMonth.forEachIndexed { i, (month, monthRecs) ->
+            val rowTop = top + HEADER_H + ROW_H * i
+            val minutesByDay = monthRecs.groupBy { it.date.dayOfMonth }
+                .mapValues { (_, recs) -> recs.sumOf { it.workMinutes } }
+            if (i % 2 == 1) { // 隔行浅底，方便横向对比
+                fill.color = 0xFFF2F7F4.toInt()
+                canvas.drawRect(RectF(left, rowTop, left + tableW, rowTop + ROW_H), fill)
+            }
+            for (d in 1..31) {
+                when {
+                    d > month.lengthOfMonth() -> fillCell(d, rowTop, ROW_H, 0xFFE8ECEA.toInt()) // 不存在日期灰底
+                    month.atDay(d).dayOfWeek.value >= 6 -> fillCell(d, rowTop, ROW_H, 0xFFEAF3EE.toInt()) // 周末浅绿
+                }
+            }
+            fillCell(32, rowTop, ROW_H, 0xFFDDF0E6.toInt()) // 合计列突出
+            text.typeface = Typeface.DEFAULT_BOLD; text.textSize = 33f; text.color = 0xFF17302B.toInt()
+            cellText("${month.year}年${month.monthValue}月", (colX[0] + colX[1]) / 2f, rowTop, ROW_H)
+            text.typeface = Typeface.DEFAULT; text.textSize = 34f
+            for (d in 1..31) {
+                val minutes = if (d <= month.lengthOfMonth()) minutesByDay[d] else null
+                if (minutes != null) cellText(hoursText(minutes), (colX[d] + colX[d + 1]) / 2f, rowTop, ROW_H)
+            }
+            text.typeface = Typeface.DEFAULT_BOLD; text.textSize = 38f; text.color = 0xFF0E7C6B.toInt()
+            cellText(hoursText(monthRecs.sumOf { it.workMinutes }), (colX[32] + colX[33]) / 2f, rowTop, ROW_H)
+        }
+
+        // 网格线
+        val tableBottom = top + HEADER_H + ROW_H * byMonth.size
+        for (x in colX) canvas.drawLine(x, top, x, tableBottom, line)
+        for (i in 0..byMonth.size + 1) {
+            val y = if (i == 0) top else top + HEADER_H + ROW_H * (i - 1)
+            canvas.drawLine(left, y, left + tableW, y, line)
+        }
+        line.strokeWidth = 3f; line.color = 0xFF0E3B33.toInt()
+        canvas.drawRect(RectF(left, top, left + tableW, tableBottom), line)
+
+        // 页脚
+        text.textAlign = Paint.Align.LEFT
+        text.typeface = Typeface.DEFAULT; text.textSize = 28f; text.color = 0xFF6B7F7A.toInt()
+        canvas.drawText(
+            "工时账本 · 导出于 " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")),
+            PAD, tableBottom + 48f, text)
+        return bitmap
+    }
+
+    /** 渲染并经系统分享发出 PNG（可存相册/发微信等）；无数据或失败返回提示文案，成功返回 null */
+    fun share(ctx: Context, records: List<WorkRecord>, scope: String): String? {
+        val bitmap = try { render(records, scope) } catch (e: Exception) { null }
+            ?: return if (records.isEmpty()) "所选范围还没有记录" else "图片生成失败"
+        return try {
+            val dir = File(ctx.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, if (scope == "ALL") "工时表_全部.png" else "工时表_$scope.png")
+            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ctx.startActivity(Intent.createChooser(intent, "分享工时表图片"))
+            null
+        } catch (e: Exception) { "图片分享失败" }
+    }
+}
+
 // ---------- 存储 ----------
 class Store(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("hourly", Context.MODE_PRIVATE)
@@ -362,7 +512,7 @@ fun App(store: Store) {
     var showMonthMenu by remember { mutableStateOf(false) }
     var showCsvPicker by rememberSaveable { mutableStateOf(false) }
     var csvScope by rememberSaveable { mutableStateOf("ALL") } // ALL 或 yyyy-MM
-    var csvMode by rememberSaveable { mutableStateOf("DETAIL") } // DETAIL 明细 / TABLE 横向工时表
+    var csvMode by rememberSaveable { mutableStateOf("DETAIL") } // DETAIL 明细 / TABLE 横向工时表 / IMAGE 工时表图片
 
     fun openNewEditor() { editorId = ""; editorSession++; showEditor = true }
     fun openEditEditor(r: WorkRecord) { editorId = r.id; editorSession++; showEditor = true }
@@ -420,6 +570,11 @@ fun App(store: Store) {
         val count = if (scope == "ALL") store.records.size
                     else store.records.count { YearMonth.from(it.date).toString() == scope }
         if (count == 0) toast("所选范围还没有记录")
+        else if (csvMode == "IMAGE") {
+            val recs = if (scope == "ALL") store.records
+                       else store.records.filter { YearMonth.from(it.date).toString() == scope }
+            HoursTableImage.share(ctx, recs, scope)?.let { toast(it) }
+        }
         else if (csvMode == "TABLE") exportCsv.launch(if (scope == "ALL") "工时表_全部.csv" else "工时表_$scope.csv")
         else exportCsv.launch(if (scope == "ALL") "工时工资_全部.csv" else "工时工资_$scope.csv")
     }
@@ -439,6 +594,7 @@ fun App(store: Store) {
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                             DropdownMenuItem(text = { Text("导出明细 CSV（选月份）") }, onClick = { showMenu = false; csvMode = "DETAIL"; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出工时表（横向，选月份）") }, onClick = { showMenu = false; csvMode = "TABLE"; showCsvPicker = true })
+                            DropdownMenuItem(text = { Text("导出工时表图片（选月份）") }, onClick = { showMenu = false; csvMode = "IMAGE"; showCsvPicker = true })
                             DropdownMenuItem(text = { Text("导出备份文件") }, onClick = { showMenu = false; exportBackup.launch(backupName()) })
                             DropdownMenuItem(text = { Text("导入备份文件") }, onClick = { showMenu = false; importBackup.launch(arrayOf("application/json", "*/*")) })
                             DropdownMenuItem(text = { Text("记一笔工时") }, onClick = { showMenu = false; openNewEditor() })
@@ -554,14 +710,18 @@ fun App(store: Store) {
 
     if (showCsvPicker) {
         AlertDialog(onDismissRequest = { showCsvPicker = false },
-            title = { Text(if (csvMode == "TABLE") "导出工时表（横向）：选择月份" else "导出明细 CSV：选择月份") },
+            title = { Text(when (csvMode) {
+                "TABLE" -> "导出工时表（横向）：选择月份"
+                "IMAGE" -> "导出工时表图片：选择月份"
+                else -> "导出明细 CSV：选择月份"
+            }) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(if (csvMode == "TABLE") "全部记录（${store.records.map { YearMonth.from(it.date) }.toSet().size} 个月）" else "全部记录（${store.records.size} 条）", color = Ink, fontSize = 16.sp,
+                    Text(if (csvMode != "DETAIL") "全部记录（${store.records.map { YearMonth.from(it.date) }.toSet().size} 个月）" else "全部记录（${store.records.size} 条）", color = Ink, fontSize = 16.sp,
                         modifier = Modifier.fillMaxWidth().clickable { startCsv("ALL") }.padding(vertical = 12.dp))
                     allMonthOptions.forEach { m ->
                         val monthRecs = store.records.filter { YearMonth.from(it.date) == m }
-                        val countText = if (csvMode == "TABLE") "${monthRecs.map { it.date }.toSet().size} 天" else "${monthRecs.size} 条"
+                        val countText = if (csvMode != "DETAIL") "${monthRecs.map { it.date }.toSet().size} 天" else "${monthRecs.size} 条"
                         Text("${m.year} 年 ${m.monthValue} 月（$countText）", color = Ink, fontSize = 16.sp,
                             modifier = Modifier.fillMaxWidth().clickable { startCsv(m.toString()) }.padding(vertical = 12.dp))
                     }
@@ -590,7 +750,8 @@ fun App(store: Store) {
                 onExportBackup = { exportBackup.launch(backupName()) },
                 onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) },
                 onExportCsv = { showSettings = false; csvMode = "DETAIL"; showCsvPicker = true },
-                onExportTableCsv = { showSettings = false; csvMode = "TABLE"; showCsvPicker = true })
+                onExportTableCsv = { showSettings = false; csvMode = "TABLE"; showCsvPicker = true },
+                onExportTableImage = { showSettings = false; csvMode = "IMAGE"; showCsvPicker = true })
         }
     }
 }
@@ -790,7 +951,7 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
 }
 
 @Composable
-fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit, onExportTableCsv: () -> Unit) {
+fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Unit, onImportBackup: () -> Unit, onExportCsv: () -> Unit, onExportTableCsv: () -> Unit, onExportTableImage: () -> Unit) {
     // 输入只改本地文本，失焦或点「完成」才校验落库，不再逐字写入
     var rate by rememberSaveable { mutableStateOf(plainMoney(store.defaultRate)) }
     var meal by rememberSaveable { mutableStateOf(plainMoney(store.mealPerMeal)) }
@@ -833,6 +994,7 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
                 OutlinedButton(onClick = onImportBackup, Modifier.fillMaxWidth()) { Text("导入备份文件") }
                 OutlinedButton(onClick = onExportCsv, Modifier.fillMaxWidth()) { Text("导出明细 CSV（选月份）") }
                 OutlinedButton(onClick = onExportTableCsv, Modifier.fillMaxWidth()) { Text("导出工时表（横向，选月份）") }
+                OutlinedButton(onClick = onExportTableImage, Modifier.fillMaxWidth()) { Text("导出工时表图片（选月份）") }
                 Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
                 Text("工时账本安卓版 $APP_VERSION · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
                 Button(onClick = { if (commitRate() && commitMeal()) onDismiss() }, Modifier.fillMaxWidth(),
