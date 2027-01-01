@@ -62,7 +62,12 @@ import kotlin.math.max
 import kotlin.math.roundToLong
 
 // ---------- 常量 ----------
-const val APP_VERSION = "1.2.2"
+const val APP_VERSION = "1.2.3"
+// 休息日落库编码：08:00–08:01 休 1 分钟 = 工时 0。旧版安卓/iOS 不认识 isRestDay 字段时
+// 忽略它也只会算出 0 工时/0 工资（iOS 上下班相同会按 24 小时算，所以不能存相同时间）。
+const val REST_START_MINUTES = 8 * 60
+const val REST_END_MINUTES = 8 * 60 + 1
+const val REST_BREAK_MINUTES = 1
 const val MAX_RATE = 10000.0 // 时薪/餐补上限（元），超过视为输入错误
 
 // ---------- 数据模型（与 iOS 2.46 字段一致） ----------
@@ -77,10 +82,13 @@ data class WorkRecord(
     val mealCount: Int? = null,
     val mealRate: Double? = null,
     val mealLunch: Boolean? = null,
-    val mealDinner: Boolean? = null
+    val mealDinner: Boolean? = null,
+    /** 休息日（1.2.3 新增）：工时 0，不计工资/餐补；备份里为可选字段，旧数据无此字段按普通记录 */
+    val isRestDay: Boolean = false
 ) {
     // 上下班相同按 0 分钟在岗（不算 24 小时）；编辑器会拦截保存，这里兜底
     val spanMinutes: Int get() {
+        if (isRestDay) return 0
         if (endMinutes == startMinutes) return 0
         var s = endMinutes - startMinutes; if (s < 0) s += 1440; return s
     }
@@ -88,7 +96,7 @@ data class WorkRecord(
     // 金额一律以“分”为整数计算/汇总，避免 Double 累加误差
     val workWageCents: Long get() = (workMinutes / 60.0 * rate * 100).roundToLong()
     val hasMealMarks: Boolean get() = mealLunch != null || mealDinner != null
-    val meals: Int get() = if (hasMealMarks) (if (mealLunch == true) 1 else 0) + (if (mealDinner == true) 1 else 0) else max(0, mealCount ?: 0)
+    val meals: Int get() = if (isRestDay) 0 else if (hasMealMarks) (if (mealLunch == true) 1 else 0) + (if (mealDinner == true) 1 else 0) else max(0, mealCount ?: 0)
     val mealLabel: String get() = if (hasMealMarks) listOfNotNull(if (mealLunch == true) "中餐" else null, if (mealDinner == true) "晚餐" else null).joinToString("+") else "$meals 餐"
     val mealWageCents: Long get() = (meals * (mealRate ?: 0.0) * 100).roundToLong()
     val wageCents: Long get() = workWageCents + mealWageCents
@@ -150,12 +158,24 @@ object BackupJson {
         // iOS: date 为当天0点，ISO8601 编码（无小数秒）
         val instant = r.date.atStartOfDay(ZoneId.systemDefault()).toInstant()
         o.put("date", iso(instant))
-        o.put("startMinutes", r.startMinutes); o.put("endMinutes", r.endMinutes)
-        o.put("breakMinutes", r.breakMinutes); o.put("rate", r.rate); o.put("note", r.note)
-        r.mealCount?.let { o.put("mealCount", it) }
-        r.mealRate?.let { o.put("mealRate", it) }
-        r.mealLunch?.let { o.put("mealLunch", it) }
-        r.mealDinner?.let { o.put("mealDinner", it) }
+        if (r.isRestDay) {
+            // 规范化为 0 工时编码（见 REST_* 常量），并带可选字段 isRestDay；
+            // 旧版/iOS 忽略该字段时仍是 0 工时、0 餐补，不会误算工资
+            o.put("startMinutes", REST_START_MINUTES); o.put("endMinutes", REST_END_MINUTES)
+            o.put("breakMinutes", REST_BREAK_MINUTES); o.put("rate", r.rate); o.put("note", r.note)
+            o.put("mealCount", 0)
+            r.mealRate?.let { o.put("mealRate", it) }
+            o.put("mealLunch", false); o.put("mealDinner", false)
+            o.put("isRestDay", true)
+        } else {
+            o.put("startMinutes", r.startMinutes); o.put("endMinutes", r.endMinutes)
+            o.put("breakMinutes", r.breakMinutes); o.put("rate", r.rate); o.put("note", r.note)
+            r.mealCount?.let { o.put("mealCount", it) }
+            r.mealRate?.let { o.put("mealRate", it) }
+            r.mealLunch?.let { o.put("mealLunch", it) }
+            r.mealDinner?.let { o.put("mealDinner", it) }
+            // 普通记录不写 isRestDay：旧数据/旧版/iOS 格式完全不变
+        }
         return o
     }
     fun recordFromJson(o: JSONObject): WorkRecord? = try {
@@ -173,18 +193,33 @@ object BackupJson {
         require(rate.isFinite() && rate >= 0 && rate <= MAX_RATE) { "rate" }
         require(mealCount == null || mealCount in 0..10) { "mealCount" }
         require(mealRate == null || (mealRate.isFinite() && mealRate >= 0 && mealRate <= MAX_RATE)) { "mealRate" }
+        // isRestDay 可选字段：旧备份/iOS 备份没有它，按普通记录；类型不对整条跳过
+        val rest = if (o.has("isRestDay") && !o.isNull("isRestDay")) o.getBoolean("isRestDay") else false
         val rawId = o.optString("id", "")
-        WorkRecord(
-            id = if (rawId.isBlank()) UUID.randomUUID().toString() else rawId,
-            date = date,
-            startMinutes = start, endMinutes = end,
-            breakMinutes = brk, rate = rate,
-            note = o.optString("note", "").take(1000),
-            mealCount = mealCount,
-            mealRate = mealRate,
-            mealLunch = if (o.has("mealLunch") && !o.isNull("mealLunch")) o.getBoolean("mealLunch") else null,
-            mealDinner = if (o.has("mealDinner") && !o.isNull("mealDinner")) o.getBoolean("mealDinner") else null
-        )
+        if (rest) {
+            // 休息日统一规范化为 0 工时编码，餐补清零，避免任何版本误算
+            WorkRecord(
+                id = if (rawId.isBlank()) UUID.randomUUID().toString() else rawId,
+                date = date,
+                startMinutes = REST_START_MINUTES, endMinutes = REST_END_MINUTES,
+                breakMinutes = REST_BREAK_MINUTES, rate = rate,
+                note = o.optString("note", "").take(1000),
+                mealCount = 0, mealRate = mealRate,
+                mealLunch = false, mealDinner = false, isRestDay = true
+            )
+        } else {
+            WorkRecord(
+                id = if (rawId.isBlank()) UUID.randomUUID().toString() else rawId,
+                date = date,
+                startMinutes = start, endMinutes = end,
+                breakMinutes = brk, rate = rate,
+                note = o.optString("note", "").take(1000),
+                mealCount = mealCount,
+                mealRate = mealRate,
+                mealLunch = if (o.has("mealLunch") && !o.isNull("mealLunch")) o.getBoolean("mealLunch") else null,
+                mealDinner = if (o.has("mealDinner") && !o.isNull("mealDinner")) o.getBoolean("mealDinner") else null
+            )
+        }
     } catch (e: Exception) { null }
 
     fun export(records: List<WorkRecord>, rate: Double, listDays: Int, meal: Double): String {
@@ -225,6 +260,11 @@ object BackupJson {
         fun esc(s: String): String { val v = s.trim(); return if (v.contains(",") || v.contains("\"") || v.contains("\n")) "\"" + v.replace("\"", "\"\"") + "\"" else v }
         val lines = mutableListOf("日期,上班,下班,休息(分钟),工时(小时),时薪(元),工时工资(元),餐别,餐数,每餐餐补(元),餐补(元),当天合计(元),备注")
         records.forEach { r ->
+            if (r.isRestDay) {
+                lines.add(listOf(r.date.toString(), "休息", "休息", "0", "0",
+                    plainMoney(r.rate), "0.00", "", "0", "0.00", "0.00", "0.00", esc(r.note)).joinToString(","))
+                return@forEach
+            }
             lines.add(listOf(r.date.toString(), r.startText, r.endText, r.breakMinutes.toString(), hoursText(r.workMinutes),
                 plainMoney(r.rate), plainMoneyCents(r.workWageCents), if (r.meals > 0) r.mealLabel else "", r.meals.toString(),
                 plainMoney(r.mealRate ?: 0.0), plainMoneyCents(r.mealWageCents), plainMoneyCents(r.wageCents), esc(r.note)).joinToString(","))
@@ -237,12 +277,18 @@ object BackupJson {
         val lines = mutableListOf(header)
         val byMonth = records.groupBy { YearMonth.from(it.date) }.entries.sortedBy { it.key }
         byMonth.forEach { (month, monthRecs) ->
-            val minutesByDay = monthRecs.groupBy { it.date.dayOfMonth }
-                .mapValues { (_, recs) -> recs.sumOf { it.workMinutes } }
+            val recsByDay = monthRecs.groupBy { it.date.dayOfMonth }
             val cells = mutableListOf(month.toString())
             for (day in 1..31) {
-                val minutes = if (day <= month.lengthOfMonth()) minutesByDay[day] else null
-                cells.add(if (minutes == null) "" else hoursText(minutes))
+                val dayRecs = if (day <= month.lengthOfMonth()) recsByDay[day] else null
+                val minutes = dayRecs?.sumOf { it.workMinutes }
+                // 只有休息记录的那天填「休」（不进合计）；有工时填工时；无记录留空
+                cells.add(when {
+                    dayRecs == null -> ""
+                    minutes != null && minutes > 0 -> hoursText(minutes)
+                    dayRecs.all { it.isRestDay } -> "休"
+                    else -> hoursText(minutes ?: 0)
+                })
             }
             cells.add(hoursText(monthRecs.sumOf { it.workMinutes }))
             lines.add(cells.joinToString(","))
@@ -328,8 +374,8 @@ object HoursTableImage {
         // 数据行
         byMonth.forEachIndexed { i, (month, monthRecs) ->
             val rowTop = top + HEADER_H + ROW_H * i
-            val minutesByDay = monthRecs.groupBy { it.date.dayOfMonth }
-                .mapValues { (_, recs) -> recs.sumOf { it.workMinutes } }
+            val recsByDay = monthRecs.groupBy { it.date.dayOfMonth }
+            val minutesByDay = recsByDay.mapValues { (_, recs) -> recs.sumOf { it.workMinutes } }
             if (i % 2 == 1) { // 隔行浅底，方便横向对比
                 fill.color = 0xFFF2F7F4.toInt()
                 canvas.drawRect(RectF(left, rowTop, left + tableW, rowTop + ROW_H), fill)
@@ -345,8 +391,19 @@ object HoursTableImage {
             cellText("${month.year}年${month.monthValue}月", (colX[0] + colX[1]) / 2f, rowTop, ROW_H)
             text.typeface = Typeface.DEFAULT; text.textSize = 34f
             for (d in 1..31) {
+                val dayRecs = if (d <= month.lengthOfMonth()) recsByDay[d] else null
                 val minutes = if (d <= month.lengthOfMonth()) minutesByDay[d] else null
-                if (minutes != null) cellText(hoursText(minutes), (colX[d] + colX[d + 1]) / 2f, rowTop, ROW_H)
+                when {
+                    dayRecs == null -> { }
+                    minutes != null && minutes > 0 -> cellText(hoursText(minutes), (colX[d] + colX[d + 1]) / 2f, rowTop, ROW_H)
+                    dayRecs.all { it.isRestDay } -> {
+                        // 只有休息记录：填「休」，不进合计
+                        text.typeface = Typeface.DEFAULT_BOLD; text.color = 0xFFB7791F.toInt()
+                        cellText("休", (colX[d] + colX[d + 1]) / 2f, rowTop, ROW_H)
+                        text.typeface = Typeface.DEFAULT; text.color = 0xFF17302B.toInt()
+                    }
+                    minutes != null -> cellText(hoursText(minutes), (colX[d] + colX[d + 1]) / 2f, rowTop, ROW_H)
+                }
             }
             text.typeface = Typeface.DEFAULT_BOLD; text.textSize = 38f; text.color = 0xFF0E7C6B.toInt()
             cellText(hoursText(monthRecs.sumOf { it.workMinutes }), (colX[32] + colX[33]) / 2f, rowTop, ROW_H)
@@ -591,7 +648,8 @@ fun App(store: Store) {
     val groups = if (allMonths || store.listDays == 0) groupsAll else groupsAll.take(store.listDays)
     val totalWageCents = summaryRecords.sumOf { it.wageCents }
     val totalMinutes = summaryRecords.sumOf { it.workMinutes }
-    val totalDays = summaryRecords.map { it.date }.toSet().size
+    val totalDays = summaryRecords.filter { !it.isRestDay }.map { it.date }.toSet().size
+    val totalRestDays = summaryRecords.filter { it.isRestDay }.map { it.date }.toSet().size
     val totalMealCents = summaryRecords.sumOf { it.mealWageCents }
     val totalMeals = summaryRecords.sumOf { it.meals }
     val allMonthOptions = (store.records.map { YearMonth.from(it.date) }.toSet() + YearMonth.now()).sortedDescending()
@@ -739,6 +797,7 @@ fun App(store: Store) {
                         Column(horizontalAlignment = Alignment.End) {
                             StatLine("工时", "${hoursText(totalMinutes)} h")
                             StatLine("出勤", "$totalDays 天")
+                            if (totalRestDays > 0) StatLine("休息", "$totalRestDays 天")
                             if (totalMeals > 0) StatLine("餐补", "${moneyCents(totalMealCents)} · $totalMeals 餐")
                         }
                     }
@@ -792,19 +851,28 @@ fun App(store: Store) {
                             Text("今天", color = BrandGreen, fontSize = 12.sp, modifier = Modifier.clip(RoundedCornerShape(50)).background(LightGreen.copy(alpha = 0.6f)).padding(horizontal = 8.dp, vertical = 2.dp))
                         }
                         Spacer(Modifier.weight(1f))
-                        Text("${hoursText(recs.sumOf { it.workMinutes })} 小时  ", color = SubInk, fontSize = 13.sp)
+                        if (recs.all { it.isRestDay }) {
+                            Text("休息日  ", color = Color(0xFFB7791F), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Text("${hoursText(recs.sumOf { it.workMinutes })} 小时  ", color = SubInk, fontSize = 13.sp)
+                        }
                         Text(moneyCents(recs.sumOf { it.wageCents }), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
                     recs.forEach { r ->
                         HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Color(0xFFE3EDE9))
                         Row(Modifier.fillMaxWidth().clickable { openEditEditor(r) }, verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Row {
-                                    Text("${r.startText}–${r.endText}", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 16.sp)
-                                    if (r.breakMinutes > 0) Text("  休 ${r.breakMinutes} 分", color = SubInk, fontSize = 13.sp)
+                                if (r.isRestDay) {
+                                    Text("休息日", fontWeight = FontWeight.SemiBold, color = Color(0xFFB7791F), fontSize = 16.sp)
+                                    Text("工时 0 小时 · 不计工资/餐补", color = SubInk, fontSize = 13.sp)
+                                } else {
+                                    Row {
+                                        Text("${r.startText}–${r.endText}", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 16.sp)
+                                        if (r.breakMinutes > 0) Text("  休 ${r.breakMinutes} 分", color = SubInk, fontSize = 13.sp)
+                                    }
+                                    Text("${hoursText(r.workMinutes)} 小时 × ${money(r.rate)}/小时", color = SubInk, fontSize = 13.sp)
+                                    if (r.meals > 0) Text("餐补 ${r.mealLabel} × ${money(r.mealRate ?: 0.0)} = ${moneyCents(r.mealWageCents)}", color = SubInk, fontSize = 13.sp)
                                 }
-                                Text("${hoursText(r.workMinutes)} 小时 × ${money(r.rate)}/小时", color = SubInk, fontSize = 13.sp)
-                                if (r.meals > 0) Text("餐补 ${r.mealLabel} × ${money(r.mealRate ?: 0.0)} = ${moneyCents(r.mealWageCents)}", color = SubInk, fontSize = 13.sp)
                                 if (r.note.isNotBlank()) Text("💬 ${r.note}", color = SubInk, fontSize = 13.sp)
                             }
                             Text(moneyCents(r.wageCents), color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -941,14 +1009,17 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
                     else {
                         val recs = byDay[day]
                         val isToday = day == LocalDate.now()
-                        val bg = when { selected == day -> LightGreen; recs != null -> Color(0xFFCFE6DF); else -> Color.Transparent }
+                        val onlyRest = recs != null && recs.all { it.isRestDay }
+                        val bg = when { selected == day -> LightGreen; onlyRest -> Color(0xFFFFF0D6); recs != null -> Color(0xFFCFE6DF); else -> Color.Transparent }
                         Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(bg).clickable { onPick(day) }.padding(vertical = 7.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             if (isToday) Box(Modifier.size(26.dp).clip(CircleShape).background(BrandGreen), contentAlignment = Alignment.Center) {
                                 Text("${day.dayOfMonth}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             } else Text("${day.dayOfMonth}", color = if (recs != null) Ink else SubInk, fontWeight = if (recs != null) FontWeight.SemiBold else FontWeight.Normal, fontSize = 15.sp, modifier = Modifier.height(26.dp))
-                            // 四舍五入到整数，与 iOS 一致（不再截断）
-                            Text(if (recs != null) shortMoneyCents(recs.sumOf { it.wageCents }) else " ", color = BrandGreen, fontSize = 11.sp)
+                            // 四舍五入到整数，与 iOS 一致（不再截断）；只有休息记录显示「休」
+                            Text(when { recs == null -> " "; onlyRest -> "休"; else -> shortMoneyCents(recs.sumOf { it.wageCents }) },
+                                color = if (onlyRest) Color(0xFFB7791F) else BrandGreen, fontSize = 11.sp,
+                                fontWeight = if (onlyRest) FontWeight.Bold else FontWeight.Normal)
                         }
                     }
                 }
@@ -956,8 +1027,11 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
             }
         }
         HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Color(0xFFE3EDE9))
+        val workDays = monthRecs.filter { !it.isRestDay }.map { it.date }.toSet().size
+        val restDays = monthRecs.filter { it.isRestDay }.map { it.date }.toSet().size
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("本月 ${hoursText(totalMinutes)} 小时 · ${byDay.size} 天", color = SubInk, fontSize = 13.sp)
+            Text("本月 ${hoursText(totalMinutes)} 小时 · 出勤 $workDays 天" +
+                (if (restDays > 0) " · 休息 $restDays 天" else ""), color = SubInk, fontSize = 13.sp)
             if (totalMeals > 0) Text(" · 餐补 ${moneyCents(totalMealCents)} · $totalMeals 餐", color = SubInk, fontSize = 13.sp)
             Spacer(Modifier.weight(1f))
             Text(moneyCents(totalWageCents), color = BrandGreen, fontWeight = FontWeight.Bold)
@@ -965,10 +1039,15 @@ fun CalendarCard(month: YearMonth, records: List<WorkRecord>, selected: LocalDat
         selected?.let { day ->
             val recs = byDay[day]
             Spacer(Modifier.height(8.dp))
+            val workRecs = recs?.filter { !it.isRestDay }
             Text(
-                if (recs == null) "${day.monthValue}月${day.dayOfMonth}日 无记录，点「记一笔工时」添加"
-                else "${day.monthValue}月${day.dayOfMonth}日 ${recs.minOf { it.startText }}–${recs.maxOf { it.endText }} · ${hoursText(recs.sumOf { it.workMinutes })} 小时" +
-                    (if (recs.sumOf { it.mealWageCents } > 0) " · 餐补 ${moneyCents(recs.sumOf { it.mealWageCents })}" else "") + " · ${moneyCents(recs.sumOf { it.wageCents })}",
+                when {
+                    recs == null -> "${day.monthValue}月${day.dayOfMonth}日 无记录，点「记一笔工时」添加"
+                    workRecs.isNullOrEmpty() -> "${day.monthValue}月${day.dayOfMonth}日 休息日 · 工时 0 小时 · ${moneyCents(0)}"
+                    else -> "${day.monthValue}月${day.dayOfMonth}日 ${workRecs.minOf { it.startText }}–${workRecs.maxOf { it.endText }} · ${hoursText(recs.sumOf { it.workMinutes })} 小时" +
+                        (if (recs.any { it.isRestDay }) " · 含休息记录" else "") +
+                        (if (recs.sumOf { it.mealWageCents } > 0) " · 餐补 ${moneyCents(recs.sumOf { it.mealWageCents })}" else "") + " · ${moneyCents(recs.sumOf { it.wageCents })}"
+                },
                 color = Ink, fontSize = 13.sp)
         }
     }
@@ -980,13 +1059,15 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
     // rememberSaveable：旋转/进程回收后编辑内容不丢
     var dateStr by rememberSaveable { mutableStateOf((existing?.date ?: defaultDate).toString()) }
     val date = try { LocalDate.parse(dateStr) } catch (e: Exception) { defaultDate }
-    var start by rememberSaveable { mutableStateOf(existing?.startMinutes ?: 8 * 60) }
-    var end by rememberSaveable { mutableStateOf(existing?.endMinutes ?: 23 * 60) }
-    var breakMin by rememberSaveable { mutableStateOf((existing?.breakMinutes ?: 60).toString()) }
+    var restDay by rememberSaveable { mutableStateOf(existing?.isRestDay ?: false) }
+    // 休息记录改回工时时给常用默认值，不带出休息的 0 工时编码时间
+    var start by rememberSaveable { mutableStateOf(if (existing == null || existing.isRestDay) 8 * 60 else existing.startMinutes) }
+    var end by rememberSaveable { mutableStateOf(if (existing == null || existing.isRestDay) 23 * 60 else existing.endMinutes) }
+    var breakMin by rememberSaveable { mutableStateOf((if (existing == null || existing.isRestDay) 60 else existing.breakMinutes).toString()) }
     var rate by rememberSaveable { mutableStateOf(plainMoney(existing?.rate ?: store.defaultRate)) }
     var note by rememberSaveable { mutableStateOf(existing?.note ?: "") }
-    var lunch by rememberSaveable { mutableStateOf(existing?.mealLunch ?: ((existing?.mealCount ?: 0) >= 1)) }
-    var dinner by rememberSaveable { mutableStateOf(existing?.mealDinner ?: ((existing?.mealCount ?: 0) >= 2)) }
+    var lunch by rememberSaveable { mutableStateOf(if (existing?.isRestDay == true) false else existing?.mealLunch ?: ((existing?.mealCount ?: 0) >= 1)) }
+    var dinner by rememberSaveable { mutableStateOf(if (existing?.isRestDay == true) false else existing?.mealDinner ?: ((existing?.mealCount ?: 0) >= 2)) }
     var pick by rememberSaveable { mutableStateOf("") } // ""/date/start/end
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val mealRate = existing?.mealRate ?: store.mealPerMeal
@@ -1001,18 +1082,32 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
     else if (breakParsed < 0 || breakParsed > 1440) errors.add("休息时间不合理（0–1440 分钟）")
     else if (span > 0 && breakParsed >= span) errors.add("休息时间不能大于或等于在岗时间（在岗 ${span} 分钟）")
     if (rateParsed == null) errors.add("时薪不合法：请输入 0–${MAX_RATE.toInt()} 的数字（最多 2 位小数）")
-    val valid = errors.isEmpty()
-    val preview = if (valid) WorkRecord(date = date, startMinutes = start, endMinutes = end,
-        breakMinutes = breakParsed!!, rate = rateParsed!!,
-        mealRate = mealRate, mealLunch = lunch, mealDinner = dinner) else null
+    val valid = restDay || errors.isEmpty()
+    val preview = when {
+        restDay -> WorkRecord(date = date, startMinutes = REST_START_MINUTES, endMinutes = REST_END_MINUTES,
+            breakMinutes = REST_BREAK_MINUTES, rate = rateParsed ?: store.defaultRate,
+            mealCount = 0, mealRate = mealRate, mealLunch = false, mealDinner = false, isRestDay = true)
+        valid -> WorkRecord(date = date, startMinutes = start, endMinutes = end,
+            breakMinutes = breakParsed!!, rate = rateParsed!!,
+            mealRate = mealRate, mealLunch = lunch, mealDinner = dinner)
+        else -> null
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(24.dp), color = Color.White) {
             Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(if (existing == null) "记一笔工时" else "编辑工时", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text(if (existing == null) "记一笔工时" else if (existing.isRestDay) "编辑休息日" else "编辑工时", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
                 Row(Modifier.fillMaxWidth().clickable { pick = "date" }.padding(vertical = 6.dp)) {
                     Text("日期", Modifier.weight(1f), color = Ink); Text(dayLabel(date), color = BrandGreen, fontWeight = FontWeight.SemiBold)
                 }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("休息日", color = Ink, fontWeight = FontWeight.SemiBold)
+                        Text("这一天休息：工时 0，不计工资和餐补", color = SubInk, fontSize = 13.sp)
+                    }
+                    Switch(restDay, { restDay = it }, colors = SwitchDefaults.colors(checkedTrackColor = BrandGreen))
+                }
+                if (!restDay) {
                 Row(Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f).clickable { pick = "start" }) { Text("上班", color = SubInk, fontSize = 13.sp); Text(WorkRecord.timeText(start), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink) }
                     Column(Modifier.weight(1f).clickable { pick = "end" }) {
@@ -1038,8 +1133,11 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
                     Text("晚餐", Modifier.weight(1f), color = Ink); Text(money(mealRate) + "  ", color = SubInk)
                     Switch(dinner, { dinner = it }, colors = SwitchDefaults.colors(checkedTrackColor = BrandGreen))
                 }
+                }
                 OutlinedTextField(note, { note = it }, label = { Text("备注") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                if (preview != null) {
+                if (preview != null && restDay) {
+                    Text("休息日 · 工时 0 小时 · 合计 ${moneyCents(0)}", color = Color(0xFFB7791F), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                } else if (preview != null) {
                     Text("工时 ${hoursText(preview.workMinutes)} 小时 · 工时工资 ${moneyCents(preview.workWageCents)}" +
                         (if (preview.meals > 0) " · 餐补 ${preview.mealLabel} ${moneyCents(preview.mealWageCents)}" else "") +
                         " · 合计 ${moneyCents(preview.wageCents)}", color = BrandGreen, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -1051,7 +1149,12 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
                     OutlinedButton(onClick = onDismiss, Modifier.weight(1f)) { Text("取消") }
                     Button(onClick = {
                         // 与预览同一组解析值落库；校验不过按钮已禁用，这里再兜底
-                        if (valid) onSave(WorkRecord(id = existing?.id ?: UUID.randomUUID().toString(), date = date,
+                        if (restDay) onSave(WorkRecord(id = existing?.id ?: UUID.randomUUID().toString(), date = date,
+                            startMinutes = REST_START_MINUTES, endMinutes = REST_END_MINUTES,
+                            breakMinutes = REST_BREAK_MINUTES, rate = rateParsed ?: existing?.rate ?: store.defaultRate,
+                            note = note.trim(), mealCount = 0, mealRate = mealRate,
+                            mealLunch = false, mealDinner = false, isRestDay = true))
+                        else if (valid) onSave(WorkRecord(id = existing?.id ?: UUID.randomUUID().toString(), date = date,
                             startMinutes = start, endMinutes = end,
                             breakMinutes = breakParsed!!, rate = rateParsed!!, note = note.trim(),
                             mealCount = preview!!.meals, mealRate = mealRate, mealLunch = lunch, mealDinner = dinner))
@@ -1064,7 +1167,8 @@ fun EditorDialog(store: Store, existing: WorkRecord?, defaultDate: LocalDate, on
     if (confirmDelete && existing != null) {
         AlertDialog(onDismissRequest = { confirmDelete = false },
             title = { Text("删除这条记录？") },
-            text = { Text("${existing.date} ${existing.startText}–${existing.endText} · ${moneyCents(existing.wageCents)}\n删除后无法恢复。") },
+            text = { Text((if (existing.isRestDay) "${existing.date} 休息日 · ${moneyCents(0)}"
+                           else "${existing.date} ${existing.startText}–${existing.endText} · ${moneyCents(existing.wageCents)}") + "\n删除后无法恢复。") },
             confirmButton = {
                 TextButton(onClick = { confirmDelete = false; onDelete(existing) }) { Text("删除", color = DangerRed) }
             },
@@ -1140,7 +1244,7 @@ fun SettingsDialog(store: Store, onDismiss: () -> Unit, onExportBackup: () -> Un
                 OutlinedButton(onClick = onExportTableCsv, Modifier.fillMaxWidth()) { Text("导出工时表（横向，选月份）") }
                 OutlinedButton(onClick = onExportTableImage, Modifier.fillMaxWidth()) { Text("导出工时表图片（选月份）") }
                 OutlinedButton(onClick = onImportCompare, Modifier.fillMaxWidth()) { Text("导入工时表比对（Excel/CSV）") }
-                Text("备份 JSON 与 iOS 版格式一致，可互导。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
+                Text("备份 JSON 与 iOS 版格式一致，可互导；休息日用可选字段保存，旧版/iOS 导入按 0 工时。导入按 id 去重合并，不覆盖已有记录。", color = SubInk, fontSize = 12.sp)
                 Text("工时账本安卓版 $APP_VERSION · © 2026 史冬亮", color = SubInk, fontSize = 12.sp)
                 Button(onClick = {
                     if (myName.trim() != store.myName) store.applyMyName(myName)
